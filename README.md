@@ -193,6 +193,26 @@ python backtest_ic.py --master output_standard/history/<実行ID>/screening_offl
 
    ブランチは公開する先端、各タグ本体はそのタグオブジェクト、各 `^{}` は対象コードのコミットと照合します。コードの後に文書をコミットした場合、ブランチには文書コミット、タグには元のコードコミットのSHAを使います。すべて一致した時点で公開完了です。
 
+### 2026-11-25のrc3公開実績
+
+`MOTOKI\\satou` のPowerShellで次を実行し、ブランチと注釈付きタグ2本をGiteaへ公開しました。
+
+```powershell
+python -I C:\project\antifragile_thematic_alpha\output\gitea_publish_rc3.py
+```
+
+公開後の `ls-remote` で、次の完全SHAを照合しました。
+
+| 参照 | 完全SHA |
+| --- | --- |
+| `refs/heads/feat/jquants-guided-screening-20260930` | `dd6a2528a9848af756bab7d0980c949f07f1e173` |
+| `refs/tags/code-v1.4.0-rc3` | `d0ec6951a336cb5d41ce781dbd7c288eee548373` |
+| `refs/tags/code-v1.4.0-rc3^{}` | `ef66dffee959d0e23274054b40b71d90b0e4fd33` |
+| `refs/tags/release-v1.4.0-rc3` | `9f0bb3ae344b60d89e438eb3f4b19284e4c3b7f2` |
+| `refs/tags/release-v1.4.0-rc3^{}` | `ef66dffee959d0e23274054b40b71d90b0e4fd33` |
+
+照合日時は `2026-11-25 15:44 JST`、公開先は `satoum0318/jquants-alpha-screener.git` です。タグ本体とタグが指すコードコミットを別々に照合しています。
+
 ## ライセンス
 
 このプロジェクトは個人利用を目的としています。
