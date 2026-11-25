@@ -156,6 +156,43 @@ python backtest_ic.py --master output_standard/history/<実行ID>/screening_offl
 - `.jquants_cache_v2_standard/`: 既定キャッシュ。信用残は専用 `margin_snapshots/` に保存
 - `output_standard/`: 既定出力。信用診断は専用 `margin_history/` に保存
 
+## スクリーナーのGitea公開
+
+作業フォルダは `C:\project\antifragile_thematic_alpha`、公開先はリモート **`gitea`** の `http://192.168.11.11:3000/satoum0318/jquants-alpha-screener.git` です。この作業フォルダの `origin` はGitHubです。Giteaの `satoum0318/HeijoushinDev` は自動売買Bot用の別リポジトリです。
+
+1. 対象ファイルだけをコミットし、公開するブランチ先端、コードのコミット、注釈付きタグ本体の完全SHAを控えます。rc3の対象ブランチは `feat/jquants-guided-screening-20260930` です。注釈付きタグ `code-v1.4.0-rc3` と `release-v1.4.0-rc3` は、コードコミット `ef66dffee959d0e23274054b40b71d90b0e4fd33` を指します。
+2. LANへの送信には `MOTOKI\satou` のPowerShellを使います。人が操作できるPowerShellで次を実行し、Windowsパスワードを認証画面に入力します。
+
+   ```powershell
+   runas.exe /profile /user:MOTOKI\satou "C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe -NoLogo -NoProfile"
+   ```
+
+3. 新しいPowerShellで対象を確認します。下の例では `remote get-url` の出力が上記の公開先1件であり、`$branchSha` とタグの表示が手順1の完全SHAに一致することを確認します。
+
+   ```powershell
+   if ((whoami) -ine 'MOTOKI\satou') { throw 'satouのPowerShellで実行してください' }
+   $repo = 'C:/project/antifragile_thematic_alpha'
+   function repoGit { & git -c "safe.directory=$repo" -C $repo @args; if ($LASTEXITCODE -ne 0) { throw 'Git操作失敗' } }
+   $branch = 'refs/heads/feat/jquants-guided-screening-20260930'
+   $code = 'refs/tags/code-v1.4.0-rc3'
+   $release = 'refs/tags/release-v1.4.0-rc3'
+   repoGit remote get-url --push --all gitea
+   $branchSha = repoGit rev-parse --verify $branch
+   $codeTagSha = repoGit rev-parse --verify "$code^{tag}"
+   $releaseTagSha = repoGit rev-parse --verify "$release^{tag}"
+   $branchSha
+   repoGit show-ref --verify --dereference $code $release
+   ```
+
+4. 確認したブランチと2つのタグだけをまとめて送信し、Gitea上の完全SHAを取得します。
+
+   ```powershell
+   repoGit push --atomic --no-follow-tags gitea "${branchSha}:$branch" "${codeTagSha}:$code" "${releaseTagSha}:$release"
+   repoGit ls-remote gitea $branch $code "$code^{}" $release "$release^{}"
+   ```
+
+   ブランチは公開する先端、各タグ本体はそのタグオブジェクト、各 `^{}` は対象コードのコミットと照合します。コードの後に文書をコミットした場合、ブランチには文書コミット、タグには元のコードコミットのSHAを使います。すべて一致した時点で公開完了です。
+
 ## ライセンス
 
 このプロジェクトは個人利用を目的としています。
