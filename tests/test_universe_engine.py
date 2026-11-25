@@ -93,6 +93,36 @@ def test_growth_thresholds_and_units_are_distinct_from_percentage_points():
     assert mixed["registration_a_status"] == "excluded"
 
 
+def test_observed_growth_failure_precedes_missing_evidence_but_both_are_reported():
+    result = evaluate(candidate(sales_cagr=None, forward_np_change=.0042588))
+    assert result["registration_a_status"] == "excluded"
+    assert result["registration_a_inputs_complete"] is False
+    assert "growth_below_threshold:forward_np_change" in result["registration_a_reasons"]
+    assert "growth_unavailable:sales_cagr" in result["registration_a_input_issues"]
+    assert "growth_below_threshold:forward_np_change" not in result["registration_a_input_issues"]
+
+
+def test_exact_fifteen_percent_boundary_after_float_growth_calculation():
+    result = evaluate(candidate(forward_np_change=115/100-1, op_income_yoy_pct=(115/100-1)*100))
+    assert result["registration_b_eligible"] is True
+
+
+@pytest.mark.parametrize("annual", [None, False])
+def test_unverified_or_noncomparable_annual_data_is_a_hold(annual):
+    result = evaluate(candidate(annual_comparable=annual, Q1=None, Q2=None))
+    assert result["registration_a_status"] == "hold"
+    assert result["registration_b_status"] == "hold"
+    assert "annual_comparable_failed" not in result["registration_a_reasons"]
+    assert result["registration_a_inputs_complete"] is False
+
+
+def test_input_completeness_separates_observed_wait_states_from_missing_inputs():
+    result = evaluate(candidate(ma200_state="above_ma200_extended", margin_diagnostic_status="not_collected"))
+    assert result["registration_a_status"] == "hold"
+    assert result["registration_a_inputs_complete"] is True
+    assert result["registration_b_inputs_complete"] is False
+
+
 @pytest.mark.parametrize("changes", [
     {"sales_cagr": None}, {"op_income_yoy_pct": None}, {"forward_np_change": None},
     {"guidance_status": "withdrawn"}, {"guidance_target": "2026-03-31"},

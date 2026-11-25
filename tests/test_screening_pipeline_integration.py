@@ -120,6 +120,8 @@ def test_real_screening_pipeline_keeps_clocks_inputs_scope_and_publication_consi
     assert final["screening_scope"]["included_codes"] == sorted(originals)
     assert final["screening_scope"]["excluded"][0]["code"] == "5001"
     assert manifest["registration_price_age_bd"] == 0
+    assert manifest["complete_symbol_count"] == len(normal_codes)
+    assert manifest["registration_evaluable_counts"] == {"a":len(normal_codes), "b":len(normal_codes)}
     assert manifest["price_asof_date"] == status["price_asof_date"] == "2026-10-27"
     assert manifest["information_cutoff"] == final["information_cutoff"] == fixed_now.isoformat()
     assert status["counts"]["target_count"] == len(normal_codes) + int(empty_new_listing)

@@ -25,12 +25,22 @@ LABELS = {
     "short_balance_not_positive": "信用売残が正の値ではない",
     "short_balance_to_volume_below_threshold": "出来高に対する信用売残が条件未達",
     "short_balance_not_accumulating": "信用売残の積み上がりを未確認",
+    "extreme_long_balance_growth_with_weak_price": "買残大幅増と株価の弱さ（株価基準日までの21営業日）",
+    "long_balance_growth_with_weak_price": "買残増と株価の弱さ（株価基準日までの21営業日）",
+    "short_balance_growth_with_weak_price": "売残増と株価の弱さ（株価基準日までの21営業日）",
+    "short_balance_growth_with_nonnegative_price_return": "売残増と株価の横ばい・上昇（株価基準日までの21営業日）",
     "sales_cagr": "売上成長率", "return_63d": "63営業日の株価変化",
     "return_rel_topix_63d": "63営業日のTOPIX相対変化", "turnover_persistence": "売買代金の持続性",
     "short_change_pct": "信用売残の変化率",
     "available": "確認可能", "unavailable": "未評価", "unknown": "未評価",
     "not_collected": "未取得", "no_rows": "該当する信用残なし",
     "not_applicable": "信用残の対象外", "collection_failed": "取得失敗",
+    "invalid": "信用残の検証不合格", "conflicting_rows": "信用残の同一日付に矛盾",
+    "unsupported_schema": "信用残の項目不一致", "price_window_incomplete": "期間中の終値欠測",
+    "1Q": "第1四半期累計", "2Q": "上期累計", "3Q": "第3四半期累計",
+    "no_current_interim": "当期の累計開示なし", "not_comparable": "会計期間・範囲の比較不可",
+    "previous_comparable_period_unavailable": "比較可能な前年同期の開示なし",
+    "profit_or_positive_baseline_unavailable": "営業利益欠測または前年同期がゼロ・赤字",
     "daily": "日次", "weekly": "週次", "finite": "倍率算出可能",
     "zero_short_balance": "売残ゼロ・倍率未定義", "both_zero": "買残・売残ともゼロ",
     "ma200_reclaim": "200日線を再奪還", "above_ma200_near": "200日線より上",
@@ -41,6 +51,7 @@ LABELS = {
     "corporate_action_basis_unknown": "株数調整の基準不明",
     "daily_history_insufficient": "日次履歴不足", "margin_history_insufficient": "信用履歴不足",
     "margin_reference_date_mismatch": "信用残の申込日が共通比較日と不一致",
+    "margin_attempt_unverified": "選択した信用残の銘柄別検証が未完了",
     "volume_history_insufficient": "出来高履歴不足", "zero_volume_denominator": "出来高の分母がゼロ",
     "zero_baseline": "比較開始時の残高がゼロ", "calendar_unverified": "営業日未確認",
     "not_available_by_cutoff": "締切時点では未確認", "not_observed_by_cutoff": "締切時点では未取得",
@@ -184,9 +195,7 @@ def _change(margin: dict, n: int, side: str) -> str:
 
 def _growth(record: dict, lane: str) -> str:
     return (f"{_label(record.get(f'registration_growth_{lane}_state'))} / "
-            f"売上CAGR {_percent(record.get('sales_cagr'), fraction=True)} / "
-            f"営業利益前年比 {_percent(record.get('op_income_yoy_pct'))} / "
-            f"予想利益変化 {_percent(record.get('forward_np_change'), fraction=True)}")
+            f"3年売上CAGR {_percent(record.get('sales_cagr'), fraction=True)}")
 
 
 def _table(lines: list[str], headers: list[str], rows: list[list]) -> None:
@@ -196,13 +205,73 @@ def _table(lines: list[str], headers: list[str], rows: list[list]) -> None:
     lines.append("")
 
 
-def _reference_report(lines: list[str], candidates: list[dict], total: int, limit: int) -> None:
+def _financial_table(lines: list[str], candidates: list[dict]) -> None:
+    rows = []
+    for record in candidates:
+        annual = record.get("financial_asof") or "期末不明"
+        target = record.get("guidance_target") or "期末不明"
+        interim = _percent(record.get("interim_op_income_yoy_pct"))
+        if record.get("interim_period_end"):
+            interim += (f"（{_label(record.get('interim_period_type') or '累計')} "
+                        f"{record.get('interim_period_start') or '開始日不明'}～{record['interim_period_end']}）")
+        if record.get("interim_op_income_yoy_pct") is None and record.get("interim_comparison_status"):
+            interim += " " + _label(record["interim_comparison_status"])
+        revision = _percent(record.get("forecast_revision_rate"), fraction=True)
+        if record.get("previous_guidance_disclosed"):
+            revision += "（前回 " + str(record["previous_guidance_disclosed"]) + "）"
+        basis = {"actual": "実績利益", "forecast": "予想利益", "both": "実績・予想同額"}.get(
+            record.get("per_selected_basis"), "未評価")
+        cap_source = {"jquants_valuation_treasury_excluded": "valuation・自己株控除後",
+                      "jquants_daily": "日足時価総額", "disclosed_shares_proxy": "開示株数から推計"}.get(
+            record.get("market_cap_source"), "未評価")
+        rows.append([record.get("code"), f"{_percent(record.get('op_income_yoy_pct'))}（{annual}期）", interim,
+                     f"{_percent(record.get('forward_np_change'), fraction=True)}（{target}期）", revision,
+                     f"実績 {annual}期 {_fmt(record.get('per_actual'))} / 予想 {target}期 {_fmt(record.get('per_forward'))}",
+                     f"{_fmt(record.get('per'))}（{basis}、{cap_source}）"])
+    _table(lines, ["コード", "通期営業利益・前年比（採点）", "直近累計営業利益・前年同期比（参考）",
+                   "会社予想純利益・前期実績比（採点）", "同一年度の前回公表予想比",
+                   "実績・会社予想PER（倍）", "採点用PER（倍）・時価総額基準"], rows)
+
+
+def _credit_window(margin: dict, n: int) -> str:
+    return (f"{margin.get(f'margin_window_start_{n}bd') or '開始日不明'}～{margin.get('margin_reference_date') or '申込日不明'} / "
+            f"買 {_change(margin, n, 'long')} / 売 {_change(margin, n, 'short')} / "
+            f"株価 {_metric(margin, f'margin_price_return_{n}bd_pct', digits=1, suffix='%')}")
+
+
+def _credit_table(lines: list[str], candidates: list[dict], price_day: str | None) -> None:
+    lines += ["信用残はJ-Quantsの銘柄別信用取引残高、株価は日足です。この表は申込日を終点に5・20営業日の残高増減と調整後終値の騰落率を比較します。",
+              "需給警告では信用残の20営業日変化（未計算なら5営業日）と、ランキングの株価基準日を終点とする21営業日騰落率を使います。", ""]
+    rows = []
+    for record in candidates:
+        margin = _margin(record)
+        ratio = _metric(margin, "margin_ratio", digits=2) if margin.get("margin_ratio_state") == "finite" else _label(margin.get("margin_ratio_state"))
+        freshness = (f"{_label(margin.get('margin_diagnostic_status'))} / {_label(margin.get('margin_frequency'))} / "
+                     f"申込から {_fmt(margin.get('margin_application_age_bd'), 0)}営業日")
+        if margin.get("margin_after_price_asof") is True:
+            freshness += " / 価格基準日より後の残高・判定使用不可"
+        rows.append([
+            record.get("code"), _metric(margin, "margin_long", suffix="株"), _metric(margin, "margin_short", suffix="株"), ratio,
+            _credit_window(margin, 5), _credit_window(margin, 20),
+            "買 " + _metric(margin, "margin_long_to_volume_20bd", digits=2) + " / 売 " + _metric(margin, "margin_short_to_volume_20bd", digits=2),
+            f"申込 {margin.get('margin_reference_date') or '未評価'} / 公表 {margin.get('margin_pub_date') or '未評価'}"
+            f" / 観測 {margin.get('margin_available_at') or '未評価'} / 株価基準 {record.get('price_asof_date') or price_day or '未評価'}", freshness])
+    _table(lines, ["コード", "買残", "売残", "買残 / 売残", "5営業日・残高増減と株価", "20営業日・残高増減と株価",
+                   "20日平均出来高との比（日）", "データの時点", "鮮度・確認状態"], rows)
+
+
+def _reference_report(lines: list[str], candidates: list[dict], total: int, limit: int, meta: dict) -> None:
+    rules = meta.get("registration_rules") or {}
+    defaults = jq_universe.UniverseConfig()
+    min_volume = rules.get("B_MIN_SHORT_TO_VOLUME_20BD", defaults.B_MIN_SHORT_TO_VOLUME_20BD)
+    min_change = rules.get("B_MIN_SHORT_CHANGE_PCT", defaults.B_MIN_SHORT_CHANGE_PCT)
+    max_score = sum(rules.get(key, getattr(defaults, key)) for key in ("B_WEIGHT_QUALITY", "B_WEIGHT_GROWTH", "B_WEIGHT_VALUATION"))
     lines += [f"### 人が確認するB参考候補 — 最大{limit}件", "",
               f"参考候補の条件を通過 {total}件 / 表示 {len(candidates)}件。正式なB適格判定は上記の件数です。",
               "財務・成長・流動性・評価額の条件と、価格・信用データの整合性を確認した銘柄です。"
               "信用売残の量・増減履歴、株価の弱さ・過熱は以下の確認事項として残し、投資適格かは人が判断します。",
-              "正式Bの既定の信用条件は売残/20日平均出来高が1以上、かつ有効な20日（未計算なら5日）の売残変化がプラスです。",
-              "参考点は財務品質・成長・評価額の合計（既定75点満点）。信用需給・価格持続性は採点せず、欠測分の再配点もしません。", ""]
+              f"正式Bの信用条件は売残/20日平均出来高が{min_volume:g}以上、かつ有効な20日（未計算なら5日）の売残変化率が{min_change:g}%超です。",
+              f"参考点は財務品質・成長・評価額の合計（{max_score:g}点満点）。信用需給・価格持続性は採点せず、欠測分の再配点もしません。", ""]
     if not candidates:
         lines += ["参考候補に必要な条件を確認できた銘柄はありません。", ""]
         return
@@ -217,17 +286,14 @@ def _reference_report(lines: list[str], candidates: list[dict], total: int, limi
                          _metric(margin, "margin_short_to_volume_20bd", digits=2),
                          _reasons(record.get("registration_b_reference_cautions"))])
     _table(lines, ["順位", "コード", "銘柄", "参考点", "成長根拠", "価格局面", "信用売残", "売残 / 20日平均出来高", "投資判断前の確認事項"], overview)
+    _financial_table(lines, candidates)
+    _credit_table(lines, candidates, meta.get("price_asof_date"))
     for record in candidates:
-        margin = _margin(record)
         lines += [f"- **{_escape(record.get('code'))} {_escape(record.get('name'))}**："
                   f"財務品質 {_escape(record.get('summary_quality_score'))}/7、PS {_fmt(record.get('ps'))}、PER {_fmt(record.get('per'))}。"
                   f"63営業日騰落率 {_percent(record.get('return_63d'), fraction=True)}、"
                   f"TOPIX相対 {_percent(record.get('return_rel_topix_63d'), fraction=True)}、"
                   f"売買代金の持続性 {_fmt(record.get('turnover_persistence'))}。",
-                  "  信用売残の変化: 5営業日 " + _escape(_change(margin, 5, "short"))
-                  + " / 20営業日 " + _escape(_change(margin, 20, "short")) + "。",
-                  "  信用の時点: 申込 " + _escape(margin.get("margin_reference_date"))
-                  + " / 公表 " + _escape(margin.get("margin_pub_date")) + "。",
                   "  その他の確認事項: " + _escape(_reasons(record.get("registration_b_warnings"))) + "。"]
     lines += ["", "詳細は top_registration_reference_b.csv、参考候補の全件は registration_reference_b.csv に保存します。", ""]
 
@@ -252,14 +318,17 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
         scope_counts = workflow.get("counts") or {}
         lines += [
             "対象: 一般投資家向け市場の普通株 / TOKYO PRO MARKETは対象外。",
-            "収集対象 {}件 / 取得済み {}件 / 未評価 {}件 / 市場による対象外 {}件。".format(
+            "収集対象 {}件 / 取得済み {}件 / 未取得 {}件 / 市場による対象外 {}件。".format(
                 _escape(scope_counts.get("target_count")), _escape(scope_counts.get("complete_count")),
                 _escape(scope_counts.get("unavailable_count")), _escape(scope_counts.get("scope_excluded_count"))),
             "信用取得: 完了 {}件 / 失敗 {}件 / 未処理 {}件。".format(
                 _escape(scope_counts.get("credit_completed_count")), _escape(scope_counts.get("credit_failed_count")),
                 _escape(scope_counts.get("credit_pending_count"))),
             "財務全履歴の最終取得（対象内の最古）: " + _escape(workflow.get("oldest_last_full_financial_at")),
-            "未評価の理由は screening_unavailable.csv、市場による対象外は scope_excluded.csv を参照してください。", ""]
+            "入力不足の理由は screening_unavailable.csv、市場による対象外は scope_excluded.csv を参照してください。", ""]
+    evaluable = meta.get("registration_evaluable_counts")
+    if isinstance(evaluable, dict):
+        lines += [f"必要な入力が揃った銘柄はA {_escape(evaluable.get('a'))}社、B {_escape(evaluable.get('b'))}社です。", ""]
     if meta.get("registration_margin_reference_date"):
         lines += ["信用残の共通比較日は " + _escape(meta["registration_margin_reference_date"])
                   + "（価格基準日の直前営業日）です。", ""]
@@ -271,13 +340,13 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
         lines += [f"適格 {counts[lane]['eligible_count']}件 / 保留 {counts[lane]['hold_count']}件 / 対象外 {counts[lane]['excluded_count']}件。", ""]
         if lane == "b":
             _reference_report(lines, selected["top_registration_reference_b.csv"], counts["b"]["reference_count"],
-                              min(top, jq_universe.B_REFERENCE_LIMIT))
+                              min(top, jq_universe.B_REFERENCE_LIMIT), meta)
             lines += ["### 正式なB適格候補", ""]
         if not candidates:
             lines += ["候補なし。欠測や条件未達を埋めて推奨することはしません。", ""]
             reasons = sorted(counts[lane]["reason_counts"].items(), key=lambda item: (-item[1], item[0]))[:10]
             if reasons:
-                lines += ["主な判定理由: " + _escape("、".join(f"{_label(reason)} {count}件" for reason, count in reasons)), ""]
+                lines += ["主な判定理由（銘柄は理由間で重複）: " + _escape("、".join(f"{_label(reason)} {count}件" for reason, count in reasons)), ""]
             else:
                 lines += ["判定理由の記録なし。入力件数と採点済みデータを確認してください。", ""]
             continue
@@ -291,7 +360,8 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
                 _label(record.get("registration_price_state")), _label(record.get("registration_supply_state")),
                 old + " / 点 " + _fmt(record.get("recommendation_score")) + " / " + _label(record.get("candidate_lane")),
             ])
-        _table(lines, ["順位", "コード", "銘柄", "登録候補点", "成長根拠", "PS / PER", "価格局面", "信用需給", "旧方式との比較"], overview)
+        _table(lines, ["順位", "コード", "銘柄", "登録候補点", "成長根拠", "PS / 採点用PER", "価格局面", "信用需給", "旧方式との比較"], overview)
+        _financial_table(lines, candidates)
         lines += ["### 採用根拠と懸念点", ""]
         for record in candidates:
             warnings = []
@@ -308,25 +378,8 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
                       f" 懸念・未評価: {_escape(_reasons(warnings))}。"]
             if component_text:
                 lines += [f"  点数内訳: {_escape(component_text)}。"]
-        lines += ["", "### 信用買残・売残の観測根拠", "",
-                  "変化は株数差分（変化率）。買残・売残の多さだけで方向や安全性を判断しません。", ""]
-        margin_rows = []
-        for record in candidates:
-            margin = _margin(record)
-            ratio = _metric(margin, "margin_ratio", digits=2) if margin.get("margin_ratio_state") == "finite" else _label(margin.get("margin_ratio_state"))
-            freshness = (f"{_label(margin.get('margin_diagnostic_status'))} / {_label(margin.get('margin_frequency'))} / "
-                         f"申込から {_fmt(margin.get('margin_application_age_bd'), 0)}営業日")
-            if margin.get("margin_after_price_asof") is True:
-                freshness += " / 価格基準日より後の残高・判定使用不可"
-            margin_rows.append([
-                record.get("code"), _metric(margin, "margin_long", suffix="株"), _metric(margin, "margin_short", suffix="株"), ratio,
-                "買 " + _change(margin, 5, "long") + " / 売 " + _change(margin, 5, "short"),
-                "買 " + _change(margin, 20, "long") + " / 売 " + _change(margin, 20, "short"),
-                "買 " + _metric(margin, "margin_long_to_volume_20bd", digits=2) + " / 売 " + _metric(margin, "margin_short_to_volume_20bd", digits=2),
-                "申込 " + str(margin.get("margin_reference_date") or "未評価") + " / 公表 " + str(margin.get("margin_pub_date") or "未評価")
-                + " / 観測 " + str(margin.get("margin_available_at") or "未評価"), freshness,
-            ])
-        _table(lines, ["コード", "買残", "売残", "買残 / 売残", "5営業日変化", "20営業日変化", "20日平均出来高との比（日）", "残高の時点", "鮮度・確認状態"], margin_rows)
+        lines += ["", "### 信用買残・売残の観測根拠", ""]
+        _credit_table(lines, candidates, meta.get("price_asof_date"))
     lines += ["## 保留と読み方", "",
               f"A・Bとも不適格で、少なくとも一方が保留の銘柄: {counts['review_count']}件。詳細は registration_review.csv を参照してください。",
               "旧方式の適格・推奨点は比較用です。新しい登録候補点と同じ尺度ではありません。",

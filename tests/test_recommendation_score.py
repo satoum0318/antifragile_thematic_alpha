@@ -105,6 +105,115 @@ def test_forward_guidance_does_not_fall_back_to_stale_or_withdrawn_forecasts():
     assert bot.guidance(statements, history)["guidance_status"] == "withdrawn"
 
 
+def interim(year, quarter, disc_date, disc_no, **changes):
+    ends = {1: "06-30", 2: "09-30", 3: "12-31"}
+    return {**annual_raw(year), "DocType": f"{quarter}QFinancialStatements_Consolidated_JP",
+            "DiscNo": disc_no, "DiscDate": disc_date, "CurPerType": f"{quarter}Q",
+            "CurPerSt": f"{year}-04-01", "CurPerEn": f"{year}-{ends[quarter]}",
+            "CurFYSt": f"{year}-04-01", "CurFYEn": f"{year+1}-03-31", **changes}
+
+
+def test_revision_uses_previous_instant_and_only_the_comparable_scope():
+    annual = {**annual_raw(2026), "NP": 26772}
+    prior = interim(2026, 1, "2026-08-05", "prior", FNP=27300)
+    current = interim(2026, 2, "2026-11-11", "latest-statement", FNP=30000)
+    same = {**current, "DiscNo": "latest-revision", "DocType": "EarnForecastRevision", "FNCNP": 29700}
+    for row in (same, {**same, "FNP": ""}):
+        statements, history = statements_and_history([annual, prior, row, current])
+        result = bot.guidance(statements, history)
+        assert result["forecast_net_income"] == 30000
+        assert result["forward_np_change"] == pytest.approx(30000 / 26772 - 1)
+        assert result["forecast_revision_rate"] == pytest.approx(30000 / 27300 - 1)
+        assert result["previous_guidance_disclosed"] == "2026-08-05T15:00:00+09:00"
+
+    # Same day, a distinct instant reaffirms the same amount: exactly zero.
+    repeated = {**same, "DiscTime": "15:01:00", "DiscNo": "later"}
+    statements, history = statements_and_history([annual, prior, current, same, repeated])
+    assert bot.guidance(statements, history)["forecast_revision_rate"] == 0
+
+
+@pytest.mark.parametrize("changes", [{"FNP": 990}, {"FNP": "", "ForecastWithdrawn": True}])
+def test_conflicting_same_time_forecasts_are_ambiguous_regardless_of_document_order(changes):
+    actual = annual_raw(2026)
+    release = interim(2026, 2, "2026-10-31", "a", FNP=1000)
+    conflict = {**release, "DocType": "EarnForecastRevision", "DiscNo": "z", **changes}
+    for rows in ([release, conflict], [conflict, release]):
+        statements, history = statements_and_history([actual, *rows])
+        result = bot.guidance(statements, history)
+        assert result["forecast_net_income"] is None
+        assert result["guidance_status"] == "ambiguous"
+
+
+def test_new_guidance_after_withdrawal_has_no_prior_numeric_baseline():
+    prior = interim(2026, 1, "2026-08-05", "a", FNP=27300)
+    withdrawn = {**prior, "DiscNo": "b", "DiscDate": "2026-09-15",
+                 "DocType": "EarnForecastRevision", "ForecastWithdrawn": True}
+    current = interim(2026, 2, "2026-11-11", "c", FNP=30000)
+    statements, history = statements_and_history([annual_raw(2026), prior, withdrawn, current])
+    result = bot.guidance(statements, history)
+    assert result["forecast_net_income"] == 30000
+    assert result["forecast_revision_rate"] is None
+
+
+@pytest.mark.parametrize("replacement,active,source", [("", True, "original"), ("false", False, "correction")])
+def test_partial_correction_updates_comparability_only_when_explicit(replacement, active, source):
+    original = {**annual_raw(2025), "DiscNo": "original", "MatChgSub": "true"}
+    corrected = {**original, "DiscNo": "correction", "DiscDate": "2025-05-16", "MatChgSub": replacement}
+    _, history = statements_and_history([original, annual_raw(2026), corrected])
+    assert ("MatChgSub" in history[1]["comparability_flags"]) == active
+    assert history[1]["field_sources"]["MatChgSub"] == source
+    assert bot.consecutive(history, 2) == (not active)
+
+
+def test_new_annual_accounting_basis_does_not_inherit_old_figures_flags_or_sources():
+    jp = {**annual_raw(2026), "DiscNo": "jp", "OP": 100, "OdP": 120, "MatChgSub": "true"}
+    ifrs = {**jp, "DocType": "FYFinancialStatements_Consolidated_IFRS",
+            "DiscDate": "2026-06-15", "DiscNo": "ifrs", "OP": 130, "OdP": "",
+            "MatChgSub": "", "SigChgInC": "true"}
+    correction = {**ifrs, "DiscDate": "2026-06-16", "DiscNo": "ifrs-correction",
+                  "OP": "", "NP": 125, "SigChgInC": ""}
+    _, history = statements_and_history([correction, jp, ifrs])
+    row = history[0]
+    assert row["operating_income"] == 130 and row["field_sources"]["operating_income"] == "ifrs"
+    assert row["net_income"] == 125 and row["field_sources"]["net_income"] == "ifrs-correction"
+    assert row["ordinary_income"] is None and "ordinary_income" not in row["field_sources"]
+    assert row["comparability_flags"] == ["SigChgInC"]
+    assert row["field_sources"]["SigChgInC"] == "ifrs" and "MatChgSub" not in row["field_sources"]
+    assert (row["first_disclosed_at"].date(), row["first_disclosure_number"]) == (dt.date(2026, 5, 15), "jp")
+    assert (row["basis_first_disclosed_at"].date(), row["basis_first_disclosure_number"]) == (dt.date(2026, 6, 15), "ifrs")
+
+
+def test_interim_restatement_cannot_fill_missing_ifrs_op_from_japanese_gaap():
+    annual = {**annual_raw(2026), "DocType": "FYFinancialStatements_Consolidated_IFRS"}
+    prior = interim(2025, 2, "2025-10-30", "prior-ifrs", OP=100, DocType="2QFinancialStatements_Consolidated_IFRS")
+    jp = interim(2026, 2, "2026-10-30", "latest-jp", OP=150)
+    ifrs = {**jp, "DiscDate": "2026-11-15", "DiscNo": "latest-ifrs",
+            "DocType": "2QFinancialStatements_Consolidated_IFRS", "OP": ""}
+    statements, history = statements_and_history([annual, prior, jp, ifrs])
+    result = bot.interim_operating_growth(statements, history[0])
+    assert result["interim_op_income_yoy_pct"] is None
+    assert result["interim_comparison_status"] == "profit_or_positive_baseline_unavailable"
+
+
+def test_latest_interim_matches_elapsed_fiscal_period_and_cutoff():
+    prior = interim(2025, 2, "2025-10-30", "prior", OP=3635)
+    current = interim(2026, 2, "2026-10-30", "current", OP=6323)
+    future = {**current, "DiscNo": "future", "DiscDate": "2026-12-10", "OP": 7777}
+    for changed in ({}, {"DocType": "2QFinancialStatements_NonConsolidated_JP"},
+                    {"CurPerSt": "2025-05-01"}, {"MatChgSub": "true"}, {"OP": 0}):
+        rows = [annual_raw(2026), {**prior, **changed}, current, future]
+        statements, _ = bot.normalize_statements(rows, "99990", "9999",
+                                                  bot.timestamp("2026-11-25T12:00:00+09:00"), bot.Config())
+        result = bot.interim_operating_growth(statements, bot.annual_history(statements)[0])
+        assert result["interim_period_end"] == "2026-09-30"
+        if changed:
+            assert result["interim_op_income_yoy_pct"] is None
+            assert result["interim_comparison_status"] != "comparable"
+        else:
+            assert result["interim_op_income_yoy_pct"] == pytest.approx((6323 / 3635 - 1) * 100)
+            assert result["interim_comparison_status"] == "comparable"
+
+
 def recommendation_input(**changes):
     return {"fundamental_edge_score": 60.0, "ma200_state": "ma200_reclaim",
             "distance_from_ma200": 0.02, "candidate_lane": "ma200_reclaim_core",

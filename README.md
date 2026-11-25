@@ -2,8 +2,8 @@
 
 J-Quants APIを使用した投資銘柄スクリーニングシステム
 
-コード版 `1.4.0-rc2-swing-review`。通常メニューの「1」でデータ更新からA・B候補の出力まで実行します。
-登録候補ロジックは `JQ-UNIVERSE-AB-1.2-rc1`。基礎データ計算と旧方式比較は `JQ-STD-CORRECTED-1.1-rc1` で識別します。
+コード版 `1.4.0-rc3`。通常メニューの「1」でデータ更新からA・B候補の出力まで実行します。
+登録候補ロジックは `JQ-UNIVERSE-AB-1.2-rc2`。基礎データ計算と旧方式比較は `JQ-STD-CORRECTED-1.1-rc2` で識別します。
 [A・Bの条件・初期値・操作](docs/JQuants_Universe_AB_Implementation.md) /
 [A・B導入前のrc2版へ復元](archive/jquants-1.1.0-rc2-before-ab-20260930/README.md) /
 [信用残の操作・実装範囲](docs/JQuants_Margin_Daily_Implementation.md) /
@@ -99,7 +99,7 @@ Bの正式な適格判定では、有効な20営業日の売残変化を優先�
 
 1.4.0-rc2では、非連結企業の会社予想、取得済みの当日決算予定、信用残の比較日、時価総額の取得元、公開時の想定売買日を修正しています。MA200以上でも終値がMA25未満かつ21営業日騰落率が負なら「反落・条件待ち」とし、正式A/Bの候補を保留します。B参考候補には、その価格条件を確認事項として表示します。長期の評価期間は主軸6〜12か月、補助1〜3年です。
 
-コード実装タグは `code-v1.4.0-rc2-swing-review`、リリースタグは `release-v1.4.0-rc2-swing-review` です。変更内容・検証結果と前版の運用確認記録は [リリースノート](CHANGELOG.md) に記載しています。
+1.4.0-rc3では、会社予想の前期実績比と前回公表予想比、実績・会社予想PER、最新累計期間の営業増益率を表示します。信用残は申込日を終点とする5・20営業日の株価と照合できます。取得済み件数と各枠で必要入力が揃った件数はレポートに表示します。変更履歴は [リリースノート](CHANGELOG.md) に記載しています。
 
 ### コマンドラインオプション
 
@@ -139,14 +139,16 @@ python backtest_ic.py --master output_standard/history/<実行ID>/screening_offl
 
 評価開始日は、情報締切とレポート生成時刻の両方を過ぎた最初の寄り付きがある営業日に合わせ、その終値を起点にします。既定ではA・Bの正式適格をそれぞれ集計し、重複銘柄は両枠に含めます。スコアとのICも各枠の適格銘柄で計算します。既定の評価窓は21・63・126・252営業日です。先の価格が未収録の期間は欠測になります。配当再投資・売買コスト・外部売買BotのEXITを含めた成績は別途評価します。
 
+各枠・期間の対象数、評価可能数、欠測数は `lane_stats_per_snapshot.csv` の `target_count`、`evaluated_count`、`missing_count` に記録します。`per_stock_returns.csv` に銘柄・期間別の欠測理由を保存します。
+
 ## ファイル構成
 
 - `runner.py`: 便利なランナースクリプト
 - `JQuamtsScreeningBot.py`: J-Quants V2 Standard オフライン一括スクリーニング
 - `jq_universe.py` / `jq_universe_report.py`: A・Bの登録候補判定と根拠レポート
 - `jq_screening_workflow.py` / `jq_screening_ui.py`: 一括更新・再開・定期再取得と通常メニュー
-- `docs/JQuants_Universe_AB_Implementation.md`: **A・B登録候補の現行仕様**（`JQ-UNIVERSE-AB-1.2-rc1`）
-- `docs/JQuants_Standard_Screening_Logic_Master.md`: **旧方式比較・基礎データ計算の正本**（`JQ-STD-CORRECTED-1.1-rc1`）
+- `docs/JQuants_Universe_AB_Implementation.md`: **A・B登録候補の現行仕様**（`JQ-UNIVERSE-AB-1.2-rc2`）
+- `docs/JQuants_Standard_Screening_Logic_Master.md`: **旧方式比較・基礎データ計算の正本**（`JQ-STD-CORRECTED-1.1-rc2`）
 - `docs/スクリーニング仕様マニュアル.md`: 正本への案内
 - `docs/archive/スクリーニング仕様マニュアル_pre-jq-std-1.0-rc1.md`: 旧正本アーカイブ
 - `config/theme_tags.yaml`: テーマタグ定義

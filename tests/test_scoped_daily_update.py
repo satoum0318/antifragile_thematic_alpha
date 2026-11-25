@@ -1,6 +1,7 @@
 """Regression checks for daily coverage and scoped, staged workflow inputs."""
 import copy
 import datetime as dt
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -96,6 +97,98 @@ def test_latest_empty_price_is_unavailable_not_fresh(tmp_path, monkeypatch):
     assert updated['symbols']['9999']['complete'] is False
     assert updated['symbols']['9999']['failure_reason'] == 'latest_price_row_missing'
     assert updated['symbols']['9999']['checked_price_date'] == '2026-09-11'
+
+
+@pytest.mark.parametrize('rows,reason', [
+    ([], 'latest_price_row_missing'),
+    ([{'Code':'99990', 'Date':'2026-10-01', 'C':None}], 'latest_price_close_missing_or_invalid'),
+])
+def test_same_day_retry_requires_a_close_in_this_response(tmp_path, monkeypatch, rows, reason):
+    client, _, _, _ = source_fixture(tmp_path, monkeypatch)
+    first = bot.update_daily(client)
+    assert first['symbols']['9999']['complete'] is True
+    fetch = client.fetch
+    client.fetch = lambda ep, p: ({'status':'complete', 'rows':rows}
+        if ep == 'equities/bars/daily' and p['date'] == '2026-10-01' else fetch(ep, p))
+    second = bot.update_daily(client)
+    item = second['symbols']['9999']
+    assert item['complete'] is False
+    assert item['failure_reason'] == reason
+    assert item['checked_price_date'] is None
+    prices = bot.bundle_rows(client.store, item['prices'])
+    assert [r for r in prices if r['Date'] == '2026-10-01'] == rows
+
+
+def test_frozen_valuation_without_usable_target_stock_cannot_replace_report(tmp_path, monkeypatch):
+    client, snap, _, _ = source_fixture(tmp_path, monkeypatch)
+    output = tmp_path/'output'
+    output.mkdir()
+    pointer = output/'latest_run.json'
+    pointer.write_bytes(b'previous-publication')
+    snap['snapshot_id'] = 'empty_valuation'
+    # Even a valid valuation for the excluded PRO market cannot certify this universe.
+    snap['globals']['valuation'] = client.store.put({'status':'complete', 'rows':[
+        {'Code':'88880', 'Date':'2026-10-01', 'MktCap':100000}]})
+    snap['price_asof_date'] = '2026-10-01'
+    snap['information_cutoff'] = '2026-10-01T19:00:00+09:00'
+    client.store.save_snapshot(snap, promote=False)
+    with pytest.raises(bot.DataError, match='valuation_no_usable_market_caps'):
+        bot.analyze_store(client.store, bot.Config(), output, snapshot_id=snap['snapshot_id'], require_current=True)
+    assert pointer.read_bytes() == b'previous-publication'
+    assert not (output/'history').exists()
+
+
+@pytest.mark.parametrize('one_missing', [False, True])
+def test_current_report_with_no_b_candidates_and_usable_market_caps_can_publish(tmp_path, monkeypatch, one_missing):
+    from test_universe_integration import current_snapshot
+
+    store, snap = current_snapshot(tmp_path)
+    monkeypatch.setattr(bot, 'now_jst', lambda: bot.timestamp(snap['information_cutoff']))
+    codes = sorted(snap['symbols'])
+    valuation = [{'Code':c+'0', 'Date':snap['price_asof_date'], 'MktCap':100_000}
+                 for c in (codes[1:] if one_missing else codes)]
+    snap['globals']['valuation'] = store.put({'status':'complete', 'rows':valuation})
+    store.save_snapshot(snap, promote=False)
+    cfg = bot.Config(REGISTRATION_RULES={'B_MIN_SHORT_TO_VOLUME_20BD':1000.})
+    output = tmp_path/'published'
+    path = bot.analyze_store(store, cfg, output, snapshot_id=snap['snapshot_id'], require_current=True)
+    meta = json.loads((path/'run_manifest.json').read_text('utf-8'))
+    assert json.loads((output/'latest_run.json').read_text('utf-8'))['run_id'] == path.name
+    assert meta['registration_counts']['b']['eligible_count'] == 0
+    assert meta['complete_symbol_count'] == len(codes)
+    # A requires five valid sector peers, whereas B's valuation uses absolute limits.
+    assert meta['registration_evaluable_counts'] == {'a':0 if one_missing else 5, 'b':4 if one_missing else 5}
+    assert meta['run_status'] == ('partial_universe' if one_missing else 'complete')
+
+
+def test_partial_liquidity_inputs_keep_observed_failures_and_legacy_review(tmp_path):
+    from test_universe_integration import current_snapshot
+
+    store, snap = current_snapshot(tmp_path)
+    for code, column, observed in [('1001','Vo',1), ('1002','Va',1), ('1003','Vo',1_000_000)]:
+        item = snap['symbols'][code]
+        blob = store.get(item['prices'])
+        other = 'Va' if column == 'Vo' else 'Vo'
+        for row in blob['rows'][-30:]:
+            row[column] = observed
+            row[other] = None
+        item['prices'] = store.put(blob)
+    rows, _, _ = bot.score_snapshot(store, snap, bot.Config())
+    by_code = {row['code']:row for row in rows}
+    for code, unavailable in [('1001','adv_jpy_20d'), ('1002','avg_volume_30d')]:
+        row = by_code[code]
+        assert row['liquidity_ok'] is False
+        assert row['candidate_lane'] == 'data_review'
+        assert 'liquidity_unknown' in row['gate_reasons']
+        assert 'liquidity_failed' not in row['gate_reasons']
+        for lane in ('a','b'):
+            assert row[f'registration_{lane}_status'] == 'excluded'
+            assert 'liquidity_ok_failed' in row[f'registration_{lane}_reasons']
+            assert 'liquidity_unavailable:' + unavailable in row[f'registration_{lane}_input_issues']
+            assert row[f'registration_{lane}_inputs_complete'] is False
+    assert by_code['1003']['liquidity_ok'] is None
+    assert by_code['1003']['registration_a_status'] == 'hold'
+    assert by_code['1004']['liquidity_ok'] is True
 
 
 def test_fatal_update_does_not_publish_new_snapshot(tmp_path, monkeypatch):

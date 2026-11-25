@@ -111,6 +111,30 @@ def test_explicit_margin_changes_only_registration_source_and_never_legacy(tmp_p
     assert snap==original
 
 
+def test_partial_snapshot_blocks_only_the_symbol_whose_transport_succeeded_but_validation_failed(tmp_path):
+    store, snap = current_snapshot(tmp_path)
+    raw = margin_rows("1001")
+    raw[0]["LongVol"] = -1  # Before the start of both diagnostic windows.
+    payload = save_margin_snapshot(store, snap, "partial_credit", rows=raw)
+    payload["status"] = "partial"
+    payload["symbols"]["1001"]["last_attempt_status"] = "invalid"
+    payload["selected_codes"].append("1002")
+    payload["targets"]["1002"] = {"api_code": "10020"}
+    payload["symbols"]["1002"] = {"margin_ref": snap["symbols"]["1002"]["margin"],
+                                  "last_attempt_status": "complete"}
+    bot.atomic_json(store.root / "margin_snapshots" / "partial_credit.json", payload)
+    rows, _, _ = bot.score_snapshot(store, snap, bot.Config(), margin_snapshot_id="partial_credit")
+    by_code = {row["code"]: row for row in rows}
+    failed = by_code["1001"]
+    assert failed["registration_a_eligible"]
+    assert failed["registration_supply_state"] == "unassessed"
+    assert failed["registration_margin_short"] is None
+    assert not failed["registration_b_eligible"] and not failed["registration_b_reference_candidate"]
+    assert "margin_attempt_unverified:invalid" in failed["registration_b_reasons"]
+    assert by_code["1002"]["registration_b_eligible"]
+    assert by_code["1002"]["registration_margin_price_return_20bd_pct"] > 0
+
+
 def test_later_observations_cannot_extend_screening_cutoff(tmp_path):
     store,snap=current_snapshot(tmp_path)
     save_margin_snapshot(store,snap,'later_observation',observed='2026-10-28T18:00:00+09:00')

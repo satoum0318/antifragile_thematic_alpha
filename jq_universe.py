@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, fields
 from numbers import Real
 from typing import Any, Mapping
 
-UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-1.2-rc1"
+UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-1.2-rc2"
 B_REFERENCE_LIMIT = 2
 JST = dt.timezone(dt.timedelta(hours=9))
 
@@ -157,22 +157,22 @@ def _growth(record: dict, rules: UniverseConfig, route: str) -> dict:
     limits = {"sales_cagr": getattr(rules, route + "_MIN_SALES_CAGR"),
               "op_income_yoy_pct": getattr(rules, route + "_MIN_OP_GROWTH_PCT"),
               "forward_np_change": getattr(rules, route + "_MIN_FORWARD_GROWTH")}
-    reasons = []
+    missing, failed = [], []
     for key, value in values.items():
         if value is None:
-            reasons.append("growth_unavailable:" + key)
-        elif value < limits[key]:
-            reasons.append("growth_below_threshold:" + key)
+            missing.append("growth_unavailable:" + key)
+        elif value < limits[key] and not math.isclose(value, limits[key], rel_tol=1e-12, abs_tol=0.):
+            failed.append("growth_below_threshold:" + key)
     if not valid:
-        reasons.append("guidance_unverified_or_unavailable")
+        missing.append("guidance_unverified_or_unavailable")
     if valid and forecast <= 0:
-        reasons.append("forecast_loss_or_zero")
+        failed.append("forecast_loss_or_zero")
     contradiction = any(value is not None and value <= 0 for value in values.values()) or (valid and forecast <= 0)
-    state = ("contradicted" if contradiction else "insufficient" if any(value is None for value in values.values())
-             else "confirmed" if not reasons else "mixed")
+    state = "contradicted" if contradiction else "mixed" if failed else "insufficient" if missing else "confirmed"
     score = None if any(value is None for value in values.values()) else sum(
         _unit(value / (3 * limits[key])) for key, value in values.items()) / 3
-    return {"state": state, "reasons": reasons, "values": values, "thresholds": limits, "unit_score": score}
+    return {"state": state, "reasons": failed + missing, "missing": missing, "failed": failed,
+            "values": values, "thresholds": limits, "unit_score": score}
 
 
 def _supply(record: dict, rules: UniverseConfig) -> dict:
@@ -185,6 +185,9 @@ def _supply(record: dict, rules: UniverseConfig) -> dict:
     application, publication = _date(record.get("margin_reference_date")), _date(record.get("margin_pub_date"))
     if record.get("registration_margin_reference_date_mismatch") is True:
         problems.append("margin_reference_date_mismatch")
+    if (record.get("registration_margin_input_mode") == "explicit_margin_snapshot"
+            and record.get("registration_margin_last_attempt_status") != "complete"):
+        problems.append("margin_attempt_unverified:" + str(record.get("registration_margin_last_attempt_status") or "not_collected"))
     if record.get("margin_diagnostic_status") != "available":
         problems.append("margin_unavailable:" + str(record.get("margin_diagnostic_status", "unknown")))
     if record.get("margin_validation_state") != "valid" or record.get("margin_target_state") != "applicable":
@@ -276,32 +279,41 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
     """Return new registration_* fields; do not mutate record or legacy scores."""
     rules = rules if isinstance(rules, UniverseConfig) else UniverseConfig.from_mapping(rules)
     rules.validate()
-    hold, excluded, warnings = [], [], list(record.get("light_issues") or [])
+    input_issues, hold, excluded, warnings = [], [], [], list(record.get("light_issues") or [])
     for key in ("common_issues", "financial_issues", "light_issues"):
         if record.get(key):
-            hold.extend(key + ":" + str(issue) for issue in record[key])
+            input_issues.extend(key + ":" + str(issue) for issue in record[key])
     if record.get("instrument_type") != "stock":
         excluded.append("not_ordinary_stock")
-    if record.get("model_scope") != "nonfinancial":
+    if record.get("model_scope") == "financial":
         excluded.append("outside_nonfinancial_model")
+    elif record.get("model_scope") != "nonfinancial":
+        input_issues.append("model_scope_unknown")
     if record.get("confirmed_severe_risk") is True:
         excluded.append("confirmed_severe_risk")
-    for key in ("liquidity_ok", "market_cap_ok", "annual_comparable", "Q1", "Q2", "op_income_stable"):
+    input_issues.extend("liquidity_unavailable:" + key for key in (record.get("liquidity_missing_inputs") or []))
+    for key in ("liquidity_ok", "market_cap_ok", "Q1", "Q2", "op_income_stable"):
         if record.get(key) is False:
             excluded.append(key + "_failed")
         elif record.get(key) is not True:
-            hold.append(key + "_unknown")
+            input_issues.append(key + "_unknown")
+    if record.get("annual_comparable") is not True:
+        input_issues.append("annual_history_not_comparable" if record.get("annual_comparable") is False
+                            else "annual_comparable_unknown")
     if record.get("annual_stale") is not False:
-        hold.append("annual_stale_or_unknown")
+        input_issues.append("annual_stale_or_unknown")
     if _number(record.get("critical_missing_count")) != 0:
-        hold.append("critical_financial_fields_missing_or_unknown")
+        input_issues.append("critical_financial_fields_missing_or_unknown")
     count, passes = _number(record.get("summary_quality_available")), _number(record.get("summary_quality_score"))
     if count != 7 or passes is None or not passes.is_integer() or not 0 <= passes <= 7:
-        hold.append("summary_quality_incomplete_or_invalid")
+        input_issues.append("summary_quality_incomplete_or_invalid")
+        if (count is not None and count.is_integer() and 0 <= count < 7 and passes is not None
+                and passes.is_integer() and 0 <= passes <= count and passes + (7 - count) < rules.MIN_QUALITY_PASSES):
+            excluded.append("financial_quality_below_threshold")
     elif passes < rules.MIN_QUALITY_PASSES:
         excluded.append("financial_quality_below_threshold")
     if record.get("market_regime") not in {"risk_on", "neutral", "risk_off"}:
-        hold.append("market_regime_unknown")
+        input_issues.append("market_regime_unknown")
     elif record.get("market_regime") == "risk_off":
         warnings.append("market_risk_off")
     if record.get("earnings_blackout") is True:
@@ -320,9 +332,9 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
         hold.append("growth_oneoff_risk_review_required")
     age = _number(record.get("registration_price_age_bd"))
     if age is None or age < 0:
-        hold.append("price_age_unknown")
+        input_issues.append("price_age_unknown")
     elif age > rules.MAX_PRICE_AGE_BD:
-        hold.append("price_stale")
+        input_issues.append("price_stale")
     price_states = {"ma200_reclaim": "trend_transition", "above_ma200_near": "uptrend_continuation",
                     "above_ma200_extended": "overheated_wait", "below_ma200_basing": "basing_wait",
                     "below_ma200_downtrend": "downtrend_wait", "ma200_unknown": "unknown"}
@@ -336,22 +348,28 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
             and price is not None and ma25 is not None and return21 is not None
             and price < ma25 and return21 < 0):
         price_state = "pullback_wait"
-    if price_state in {"downtrend_wait", "overheated_wait", "pullback_wait", "unknown"}:
+    if price_state == "unknown":
+        input_issues.append("price_condition:unknown")
+    elif price_state in {"downtrend_wait", "overheated_wait", "pullback_wait"}:
         hold.append("price_condition:" + price_state)
     if price_state == "basing_wait":
         if count != 7 or passes is None or passes < 6:
             hold.append("basing_quality_requires_six_of_seven")
         return21 = _number(record.get("return_21d"))
-        if return21 is None or return21 <= 0:
+        if return21 is None:
+            input_issues.append("basing_positive_return_unconfirmed")
+        elif return21 <= 0:
             hold.append("basing_positive_return_unconfirmed")
-        if record.get("recent_60d_low_update") is not False:
+        if record.get("recent_60d_low_update") is None:
+            input_issues.append("basing_no_recent_low_update_unconfirmed")
+        elif record.get("recent_60d_low_update") is not False:
             hold.append("basing_no_recent_low_update_unconfirmed")
         if record.get("market_regime") == "risk_off":
             hold.append("basing_market_risk_off")
     supply = _supply(record, rules)
     out = {"registration_logic_version": UNIVERSE_LOGIC_VERSION,
            "registration_is_order_permission": False, "registration_price_state": price_state,
-           "registration_price_warnings": sorted(set(reason for reason in hold if
+           "registration_price_warnings": sorted(set(reason for reason in input_issues + hold if
                 reason.startswith("price_") or reason == "earnings_blackout")),
            "registration_supply_state": supply["state"], "registration_supply_reasons": supply["reasons"],
            "registration_supply_warnings": supply["warnings"],
@@ -365,24 +383,22 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
     sector_ps = _number(record.get("ps_vs_sector"))
     for route in ("a", "b"):
         prefix, upper = "registration_" + route + "_", route.upper()
-        route_hold, route_excluded = list(hold), list(excluded)
+        route_inputs, route_hold, route_excluded = list(input_issues), list(hold), list(excluded)
         if route == "b":
-            route_hold = [reason for reason in route_hold if reason != "light_issues:sector_benchmark_insufficient"]
+            route_inputs = [reason for reason in route_inputs if reason != "light_issues:sector_benchmark_insufficient"]
         growth = _growth(record, rules, upper)
-        if growth["state"] == "insufficient":
-            route_hold.extend(growth["reasons"])
-        elif growth["state"] != "confirmed":
-            route_excluded.extend(growth["reasons"])
+        route_inputs.extend(growth["missing"])
+        route_excluded.extend(growth["failed"])
         max_ps, max_per = getattr(rules, upper + "_MAX_PS"), getattr(rules, upper + "_MAX_PER")
         for name, value, maximum in (("ps", ps, max_ps), ("per", per, max_per)):
             if value is None:
-                route_hold.append(name + "_unknown")
+                route_inputs.append(name + "_unknown")
             elif value <= 0 or value > maximum:
                 route_excluded.append(name + "_outside_route_range")
         valuation = None if ps is None or per is None or ps <= 0 or per <= 0 else .5 * _unit(1 - ps / max_ps) + .5 * _unit(1 - per / max_per)
         if route == "a":
             if sector_ps is None or sector_ps <= 0:
-                route_hold.append("sector_ps_comparison_unavailable")
+                route_inputs.append("sector_ps_comparison_unavailable")
                 valuation = None
             elif valuation is not None:
                 valuation = .4 * _unit(1 - ps / max_ps) + .3 * _unit(1 - sector_ps / 2) + .3 * _unit(1 - per / max_per)
@@ -390,12 +406,12 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                      "overheated_wait": .2, "downtrend_wait": 0., "pullback_wait": 0.}.get(price_state)
         if route == "b":
             if supply["reasons"]:
-                route_hold.extend(supply["reasons"])
+                route_inputs.extend(supply["reasons"])
             if record.get("margin_frequency") != "daily":
-                route_hold.append("daily_margin_required")
+                route_inputs.append("daily_margin_required")
             for key in ("short_balance", "short_to_volume_20bd", "short_change_pct"):
                 if supply[key] is None:
-                    route_hold.append("short_evidence_missing:" + key)
+                    route_inputs.append("short_evidence_missing:" + key)
             if not supply["reasons"]:
                 if supply["short_balance"] is not None and supply["short_balance"] <= 0:
                     route_excluded.append("short_balance_not_positive")
@@ -409,7 +425,7 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                                        ("return_rel_topix_63d", relative, relative is not None and relative >= rules.B_MIN_RELATIVE_RETURN_63D),
                                        ("turnover_persistence", turnover, turnover is not None and turnover >= rules.B_MIN_TURNOVER_PERSISTENCE)):
                 if value is None:
-                    route_hold.append("momentum_unknown:" + name)
+                    route_inputs.append("momentum_unknown:" + name)
                 elif not valid:
                     route_hold.append("momentum_wait:" + name)
             technical = None if any(value is None for value in (ret, relative, turnover)) else (
@@ -424,11 +440,14 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                                                                  + .5 * _unit(supply["short_change_pct"] / 50)))
         score = None if any(value is None for value in components.values()) else sum(components.values())
         if score is None:
-            route_hold.append("score_components_unavailable")
+            route_inputs.append("score_components_unavailable")
+        route_hold.extend(route_inputs)
         status = "excluded" if route_excluded else "hold" if route_hold else "eligible"
         if route == "b":
             out.update(_b_reference(record, rules, route_hold, route_excluded, components, growth, status == "eligible"))
         out.update({prefix + "eligible": status == "eligible", prefix + "status": status,
+                    prefix + "inputs_complete": not route_inputs,
+                    prefix + "input_issues": sorted(set(route_inputs)),
                     prefix + "score": score, prefix + "components": components,
                     prefix + "reasons": sorted(set(route_excluded + route_hold)),
                     prefix + "warnings": sorted(set(warnings + supply["warnings"] +

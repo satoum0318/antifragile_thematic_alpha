@@ -165,6 +165,29 @@ def test_invalid_publication_order_is_not_accepted_even_after_observation():
     assert result["margin_diagnostic_status"] == "observed_before_publication_date"
 
 
+def test_price_returns_end_on_the_credit_date_and_use_split_adjusted_closes():
+    rows = prices()
+    applications = [r for r in rows if r["Date"] <= "2026-10-26"]
+    for r in rows:
+        r["C"] = 100
+    applications[-6]["C"] = 110
+    applications[-2].update(C=50, AdjFactor=.5, ExRT="1")
+    applications[-1]["C"] = 55
+    rows[-1]["C"] = 999   # Later prices never contribute to this window.
+    result = diagnose(bundle(daily_rows()), price_rows=rows, asof="2026-10-27")
+    assert result["margin_reference_date"] == applications[-1]["Date"]
+    assert result["margin_window_start_20bd"] == applications[-21]["Date"]
+    assert result["margin_window_start_5bd"] == applications[-6]["Date"]
+    assert result["margin_price_return_20bd_pct"] == pytest.approx(10)
+    assert result["margin_price_return_5bd_pct"] == pytest.approx(0)
+    assert result["margin_short_change_5bd_pct"] is None  # Share balances cannot span the split.
+    applications[-10]["C"] = None
+    missing = diagnose(bundle(daily_rows()), price_rows=rows)
+    assert missing["margin_price_return_20bd_pct"] is None
+    assert missing["margin_metric_reasons"]["margin_price_return_20bd_pct"] == "price_window_incomplete"
+    assert missing["margin_price_return_5bd_pct"] == pytest.approx(0)
+
+
 def test_five_and_twenty_sessions_require_six_and_twenty_one_daily_observations():
     for end, n, expected in [("2026-10-02", 5, 5.0), ("2026-10-26", 20, 20.0)]:
         result = diagnose(bundle(daily_rows(end)))

@@ -3,6 +3,8 @@ from collections import Counter
 import datetime as dt
 from urllib.parse import urlsplit
 
+import pytest
+
 import JQuamtsScreeningBot as bot
 
 
@@ -32,7 +34,7 @@ class FakeSession:
                                  "CoName": "Synthetic ordinary stock", "Mkt": "0111",
                                  "ProdCat": "011", "S33": "5250"}],
             "equities/bars/daily": [],
-            "equities/valuation": [],
+            "equities/valuation": [{"Date": "2026-09-11", "Code": "99990", "MktCap": 100000}],
             "fins/summary": [{"Code": "99990", "DiscDate": "2026-05-15"}],
             "fins/earnings-date": [],
         }
@@ -56,6 +58,21 @@ def make_client(tmp_path, monkeypatch, price_status=200, session=None):
     client = bot.Client("fake-test-key", bot.Config(), bot.Store(tmp_path / "cache"),
                         session=session, limiter=FakeLimiter(), sleep=sleeps.append)
     return client, session, sleeps
+
+
+@pytest.mark.parametrize("valuation", [
+    [],
+    [{"Date": "2026-09-11", "Code": "99990", "MktCap": 0}],
+    [{"Date": "2026-09-11", "Code": "99980", "MktCap": 100000}],
+])
+def test_all_missing_or_outside_master_market_caps_stop_collection(tmp_path, monkeypatch, valuation):
+    client, session, _ = make_client(tmp_path, monkeypatch)
+    get = session.get
+    monkeypatch.setattr(session, "get", lambda url, **kw:
+                        FakeResponse(200, valuation) if url.endswith("equities/valuation") else get(url, **kw))
+    with pytest.raises(bot.DataError, match="valuation_no_usable_market_caps"):
+        bot.collect_globals(client)
+    assert not (client.store.root / "latest_snapshot.json").exists()
 
 
 def test_empty_http200_prices_are_not_a_completed_symbol(tmp_path, monkeypatch):

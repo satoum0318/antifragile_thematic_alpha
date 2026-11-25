@@ -96,17 +96,48 @@ def test_standard_price_source_uses_split_factors_and_preserves_missing_sessions
     assert backtest._forward_return_business_days(gap, dt.date(2026, 11, 16), 1) is None
 
 
+def test_missing_last_price_does_not_invalidate_other_symbols_or_earlier_windows(tmp_path):
+    store, snap = standard_snapshot(tmp_path)
+    earlier_rows = bot.bundle_rows(store, snap["symbols"]["1234"]["prices"])[:-1]
+    snap["symbols"]["2345"] = {"prices": store.put({"status": "complete", "rows": [
+        {**row, "Code": "23450"} for row in earlier_rows]})}
+    late_rows = bot.bundle_rows(store, snap["symbols"]["1234"]["prices"])[1:]
+    snap["symbols"]["4567"] = {"prices": store.put({"status": "complete", "rows": [
+        {**row, "Code": "45670"} for row in late_rows]})}
+    master = tmp_path / "screening_offline.csv"
+    pd.DataFrame([{"code": code, "price_asof_date": "2026-11-13",
+                   "registration_a_eligible": True, "registration_b_eligible": False}
+                  for code in ("1234", "2345", "3456", "4567")]).to_csv(master, index=False)
+    details, _, lanes = backtest.run_single_snapshot(master, None, [1, 2], [], "registration",
+                                                      price_store=store, price_snapshot=snap)
+    details = details.set_index("code")
+    assert details.loc["1234", "fwd_ret_2d"] == pytest.approx(.1)
+    assert details.loc["2345", "fwd_ret_1d"] == pytest.approx(0)
+    assert details.loc["2345", "fwd_ret_2d_missing_reason"] == "window_close_missing_or_invalid"
+    assert details.loc["3456", "fwd_ret_1d_missing_reason"] == "price_history_missing"
+    assert details.loc["4567", "entry_reference_date"] == "2026-11-16"
+    assert details.loc["4567", "fwd_ret_1d_missing_reason"] == "entry_close_missing"
+    lanes = lanes.set_index(["lane", "horizon_col"])
+    assert lanes.loc[("a", "fwd_ret_1d"), "evaluated_count"] == 2
+    assert lanes.loc[("a", "fwd_ret_2d"), ["target_count", "evaluated_count", "missing_count"]].tolist() == [4, 1, 3]
+    assert lanes.loc[("b", "fwd_ret_2d"), "target_count"] == 0
+    assert pd.isna(lanes.loc[("b", "fwd_ret_2d"), "mean_return"])
+
+
 def test_cli_pins_future_snapshot_and_writes_its_evidence(tmp_path, monkeypatch):
     store, snapshot = standard_snapshot(tmp_path)
     master = tmp_path / "screening_offline.csv"
     pd.DataFrame([{"code": "1234", "price_asof_date": "2026-11-16", "registration_a_eligible": True,
                    "registration_a_score": 80}]).to_csv(master, index=False)
     outdir = tmp_path / "backtest"
+    outdir.mkdir()
+    (outdir / "ic_summary.csv").write_text("score,mean_ic\nprevious,1.0\n", encoding="utf-8")
     assert backtest.main(["--master", str(master), "--cache-dir", str(store.root),
                           "--price-snapshot-id", snapshot["snapshot_id"], "--horizons", "1",
                           "--outdir", str(outdir)]) == 0
     metadata = json.loads((outdir / "run_meta.json").read_text("utf-8"))
     assert metadata["price_snapshot_id"] == "future"
     assert metadata["price_snapshot_input_hash"] == bot.digest(snapshot)
+    assert pd.read_csv(outdir / "ic_summary.csv").empty
     returns = pd.read_csv(outdir / "per_stock_returns.csv")
     assert returns.iloc[0]["fwd_ret_1d"] == pytest.approx(.1)

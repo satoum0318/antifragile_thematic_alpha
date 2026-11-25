@@ -149,3 +149,28 @@ def test_report_exposes_the_common_credit_comparison_date():
     meta["registration_margin_reference_date"] = "2026-10-23"
     report = markdown_report([], meta)
     assert "信用残の共通比較日は 2026-10-23（価格基準日の直前営業日）です。" in report
+
+
+def test_report_discloses_financial_periods_per_bases_and_matched_credit_returns_without_rescoring():
+    record = candidate("1939")
+    record.update(financial_asof="2026-03-31", op_income_yoy_pct=9.28, interim_period_start="2026-04-01",
+                  interim_period_end="2026-09-30", interim_period_type="2Q", interim_op_income_yoy_pct=73.9,
+                  guidance_target="2027-03-31", forward_np_change=.0533, forecast_revision_rate=.197,
+                  previous_guidance_disclosed="2026-04-30T16:30:00+09:00", per_actual=14.41,
+                  per_forward=13.68, per=14.41, per_selected_basis="actual",
+                  market_cap_source="jquants_valuation_treasury_excluded",
+                  registration_margin_diagnostic={"margin_reference_date": "2026-11-20", "margin_pub_date": "2026-11-24",
+                                                 "margin_window_start_20bd": "2026-10-22", "margin_price_return_20bd_pct": 1.85})
+    meta = dict(metadata(), price_asof_date="2026-11-24", registration_evaluable_counts={"a": 1, "b": 0},
+                registration_rules={"B_WEIGHT_GROWTH": 35., "B_WEIGHT_TECHNICAL": 25.,
+                                    "B_MIN_SHORT_TO_VOLUME_20BD": 1.5, "B_MIN_SHORT_CHANGE_PCT": 10.})
+    record["registration_a_warnings"] = ["short_balance_growth_with_weak_price"]
+    before = copy.deepcopy(record)
+    report = markdown_report([record], meta)
+    assert record == before
+    for text in ("9.3%（2026-03-31期）", "73.9%（上期累計 2026-04-01～2026-09-30）", "5.3%（2027-03-31期）",
+                 "19.7%（前回 2026-04-30T16:30:00+09:00）", "実績 2026-03-31期 14.41 / 予想 2027-03-31期 13.68",
+                 "14.41（実績利益、valuation・自己株控除後）", "2026-10-22～2026-11-20", "株価 1.9%",
+                 "株価基準 2026-11-24", "入力が揃った銘柄はA 1社、B 0社", "1.5以上", "10%超", "70点満点",
+                 "売残増と株価の弱さ（株価基準日までの21営業日）"):
+        assert text in report

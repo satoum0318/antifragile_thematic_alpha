@@ -292,6 +292,24 @@ def _corporate_action_reason(sessions: list[dt.date], prices: dict, *,
     return None
 
 
+def _window_price_return(window, prices):
+    """Adjusted close-to-close percent, with the final session as the share basis."""
+    if not window:
+        return None, "calendar_unverified"
+    closes = [_number((prices.get(day) or {}).get("C")) for day in window]
+    if any(close is None or close <= 0 for close in closes):
+        return None, "price_window_incomplete"
+    # A split on the start date is already in its closing price. Only later
+    # factors apply to that close, as in the screener's adjusted price series.
+    factors = [_number(prices[day].get("AdjFactor")) for day in window[1:]]
+    if any(factor is None or factor <= 0 for factor in factors):
+        return None, "corporate_action_unverified"
+    adjusted_start = closes[0] * math.prod(factors)
+    if not math.isfinite(adjusted_start) or adjusted_start <= 0:
+        return None, "nonfinite_calculation"
+    return 100 * (closes[-1] / adjusted_start - 1), None
+
+
 def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str | None = None,
                       price_asof_date: dt.date | None = None,
                       calendar_rows: list[dict] | None = None,
@@ -333,6 +351,9 @@ def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str |
                "margin_bridge_long_change_pct", "margin_bridge_short_change_pct"]
     metrics += [f"margin_{side}_change_{n}bd_pct" for side in ("long", "short") for n in (1, 5, 20)]
     metrics += [f"margin_{side}_change_{n}bd_vol" for side in ("long", "short") for n in (1, 5, 20)]
+    for n in (5, 20):
+        out[f"margin_window_start_{n}bd"] = None
+        metrics.append(f"margin_price_return_{n}bd_pct")
     for key in metrics:
         out[key] = None
         states[key], reasons[key] = "unavailable", "no_usable_row"
@@ -358,6 +379,8 @@ def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str |
         return stop("unsupported_schema")
     if not adapted["row_versions"]:
         return stop("no_rows")
+    if reference_date is not None and adapted["adapter_status"] != "valid":
+        return stop(adapted["adapter_status"], adapted["adapter_reasons"])
     days, calendar_problem = _calendar(calendar_rows)
     # No fallback to an old valid Date when a malformed current Date cannot be
     # ordered safely.
@@ -478,6 +501,13 @@ def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str |
             problem = window_reason(window)
             if window is not None and len(window) != n + 1:
                 problem = "business_day_gap"
+        if n in (5, 20):
+            if window and len(window) == n + 1:
+                out[f"margin_window_start_{n}bd"] = window[0].isoformat()
+                change, price_reason = _window_price_return(window, prices)
+            else:
+                change, price_reason = None, problem
+            set_metric(f"margin_price_return_{n}bd_pct", change, price_reason)
         for side, field in (("long", "LongVol"), ("short", "ShrtVol")):
             key = f"margin_{side}_change_{n}bd_pct"
             baseline = _number(selected[window[0]]["normalized_row"].get(field)) if not problem else None

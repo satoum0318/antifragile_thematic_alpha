@@ -43,6 +43,7 @@ DEFAULT_SCORE_COLUMNS = [
 ]
 
 DEFAULT_LANE_COLUMN = "registration"
+CONTEXT_COLUMNS = ("price_asof_date", "information_cutoff", "generated_at", "next_trade_date", "run_id")
 
 
 def _parse_date(s: str) -> datetime.date:
@@ -73,7 +74,7 @@ def _screening_context(master_csv: Path, frame: pd.DataFrame, asof: Optional[dat
     manifest_path = master_csv.parent / "run_manifest.json"
     manifest = json.loads(manifest_path.read_text("utf-8")) if manifest_path.is_file() else {}
     values = {}
-    for key in ("price_asof_date", "information_cutoff", "generated_at", "next_trade_date", "run_id"):
+    for key in CONTEXT_COLUMNS:
         observed = frame[key].dropna().astype(str).unique() if key in frame else []
         if len(observed) > 1:
             raise ValueError("Mixed screening context: " + key)
@@ -93,7 +94,8 @@ def _screening_context(master_csv: Path, frame: pd.DataFrame, asof: Optional[dat
             "run_id": values["run_id"]}
 
 
-def _load_standard_prices(code: str, store: Any, snapshot: dict) -> Optional[pd.DataFrame]:
+def _load_standard_prices(code: str, store: Any, snapshot: dict,
+                          sessions: Optional[pd.DatetimeIndex] = None) -> Optional[pd.DataFrame]:
     import JQuamtsScreeningBot as bot
 
     item = snapshot.get("symbols", {}).get(code, {})
@@ -106,10 +108,13 @@ def _load_standard_prices(code: str, store: Any, snapshot: dict) -> Optional[pd.
     api_code = str(rows[0].get("Code", ""))
     if bot.canonical_code(api_code) != code:
         raise ValueError("Price snapshot code mismatch: " + code)
-    calendar_rows = bot.bundle_rows(store, snapshot.get("globals", {}).get("calendar"))
-    sessions = bot.trading_sessions(calendar_rows)
-    frame = bot.price_frame(rows, api_code, sessions, bot.date(snapshot.get("price_asof_date")))
-    return pd.DataFrame({"date": frame.index.date, "close": frame["AC"].to_numpy()})
+    if sessions is None:
+        calendar_rows = bot.bundle_rows(store, snapshot.get("globals", {}).get("calendar"))
+        sessions = bot.trading_sessions(calendar_rows)
+    frame = bot.price_frame(rows, api_code, sessions, bot.date(snapshot["price_asof_date"]),
+                            require_asof_close=False)
+    return pd.DataFrame({"date": frame.index.date, "close": frame["AC"].to_numpy(),
+                         "raw_close": frame["C"].to_numpy(), "factor": frame["AdjFactor"].to_numpy()})
 
 
 def _entry_reference_date(prices: pd.DataFrame, context: dict) -> Optional[datetime.date]:
@@ -180,28 +185,38 @@ def _load_prices_for_code(code: str) -> Optional[pd.DataFrame]:
     return df.reset_index(drop=True)
 
 
+def _window_return(sessions_from_entry: pd.DataFrame, horizon: int) -> tuple[Optional[float], Optional[str]]:
+    """Measure a close-to-close window using only events through its exit."""
+    if horizon < 1:
+        raise ValueError("horizon must be positive")
+    if len(sessions_from_entry) <= horizon:
+        return None, "horizon_not_reached"
+    window = sessions_from_entry.iloc[:horizon + 1]
+    column = "raw_close" if "raw_close" in window else "close"
+    closes = pd.to_numeric(window[column], errors="coerce")
+    if not np.isfinite(closes).all() or (closes <= 0).any():
+        return None, "window_close_missing_or_invalid"
+    base = closes.iloc[0]
+    if column == "raw_close":
+        # An ex-date factor adjusts strictly earlier closes, including the entry.
+        factors = window["factor"].iloc[1:]
+        if not np.isfinite(factors).all() or (factors <= 0).any():
+            return None, "window_adjustment_factor_missing_or_invalid"
+        base *= factors.prod()
+    if not np.isfinite(base) or base <= 0:
+        return None, "window_adjustment_factor_missing_or_invalid"
+    value = float(closes.iloc[-1] / base - 1)
+    return (value, None) if np.isfinite(value) else (None, "nonfinite_return")
+
+
 def _forward_return_business_days(
     prices: pd.DataFrame, asof: datetime.date, horizon: int,
     *, entry_date: Optional[datetime.date] = None,
 ) -> Optional[float]:
-    """asof より厳密に後 (>) の最初の営業日を起点とし、そこから horizon 営業日後の
-    終値を用いて単純リターンを算出する。"""
-    if horizon < 1:
-        raise ValueError("horizon must be positive")
-    if prices is None or prices.empty:
+    if prices is None:
         return None
     sub = prices[prices["date"] >= entry_date] if entry_date is not None else prices[prices["date"] > asof]
-    if sub.empty or len(sub) <= horizon:
-        return None
-    base = sub.iloc[0]["close"]
-    target = sub.iloc[horizon]["close"]
-    window = pd.to_numeric(sub.iloc[:horizon + 1]["close"], errors="coerce")
-    if not np.isfinite(window).all() or (window <= 0).any():
-        return None
-    try:
-        return float(target) / float(base) - 1.0
-    except (TypeError, ZeroDivisionError):
-        return None
+    return _window_return(sub, horizon)[0]
 
 
 def _spearman_ic(x: pd.Series, y: pd.Series) -> Tuple[Optional[float], int]:
@@ -235,23 +250,28 @@ def _lane_stats_single(
     snap: pd.DataFrame,
     lane_col: str,
     horizon_col: str,
+    *, expected_lane: Optional[str] = None,
 ) -> pd.DataFrame:
     if lane_col not in snap.columns or horizon_col not in snap.columns:
         return pd.DataFrame()
-    g = snap.groupby(lane_col)[horizon_col]
+    groups = ([(expected_lane, snap[horizon_col])] if expected_lane is not None
+              else snap.groupby(lane_col)[horizon_col])
     rows: List[Dict[str, Any]] = []
-    for lane, vals in g:
+    for lane, vals in groups:
         v = pd.to_numeric(vals, errors="coerce").dropna()
-        if v.empty:
+        if v.empty and expected_lane is None:
             continue
         rows.append({
             "lane": str(lane),
             "horizon_col": horizon_col,
             "n": int(len(v)),
+            "target_count": len(vals),
+            "evaluated_count": len(v),
+            "missing_count": len(vals) - len(v),
             "hit_rate": float((v > 0).mean()),
             "mean_return": float(v.mean()),
             "median_return": float(v.median()),
-            "stdev": float(v.std(ddof=0)) if len(v) > 1 else 0.0,
+            "stdev": float(v.std(ddof=0)),
             "worst": float(v.min()),
             "best": float(v.max()),
         })
@@ -275,38 +295,62 @@ def run_single_snapshot(
     """
     if not master_csv.exists():
         raise FileNotFoundError(f"master_csv not found: {master_csv}")
-    df = pd.read_csv(master_csv, encoding="utf-8-sig", dtype={"code": str})
+    inputs = {"code", "name", lane_col, "registration_a_eligible", "registration_b_eligible",
+              *score_cols, *CONTEXT_COLUMNS}
+    df = pd.read_csv(master_csv, encoding="utf-8-sig", dtype={"code": str}, usecols=lambda c: c in inputs)
+    if "code" not in df.columns:
+        raise ValueError("master_csv に code 列がありません (flatten 後の CSV を渡してください)")
     if df.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
-    if "code" not in df.columns:
-        raise ValueError("master_csv に code 列がありません (flatten 後の CSV を渡してください)")
-
     context = _screening_context(master_csv, df, asof)
     asof_eff = context["asof"]
+    sessions = None
+    market_entry = None
+    if price_snapshot is not None:
+        import JQuamtsScreeningBot as bot
+        calendar = bot.bundle_rows(price_store, price_snapshot.get("globals", {}).get("calendar"))
+        sessions = bot.trading_sessions(calendar)
+        if pd.Timestamp(price_snapshot["price_asof_date"]) not in sessions:
+            raise ValueError("Price snapshot calendar missing its as-of session")
+        observed_sessions = sessions[sessions <= pd.Timestamp(price_snapshot["price_asof_date"])]
+        market_entry = _entry_reference_date(pd.DataFrame({"date": observed_sessions.date}), context)
 
     rows: List[Dict[str, Any]] = []
     for _, r in df.iterrows():
         code = str(r.get("code") or "").strip()
         if not code:
             continue
-        prices = (_load_standard_prices(code, price_store, price_snapshot)
+        prices = (_load_standard_prices(code, price_store, price_snapshot, sessions)
                   if price_snapshot is not None else _load_prices_for_code(code))
-        if prices is None:
-            continue
-        entry_date = _entry_reference_date(prices, context)
+        entry_date = market_entry
+        if sessions is None and prices is not None:
+            entry_date = _entry_reference_date(prices, context)
+        window = None
+        missing_reason = "price_history_missing" if prices is None else "entry_session_unavailable"
+        if entry_date is not None and prices is not None:
+            available = prices[prices["date"] >= entry_date]
+            if len(available) and available.iloc[0]["date"] == entry_date:
+                window = available
+            else:
+                missing_reason = "entry_close_missing"
         rec: Dict[str, Any] = {
             "code": code,
             "name": r.get("name"),
             "asof": asof_eff.isoformat(),
             "snapshot": master_csv.name,
             "run_id": context["run_id"],
+            "has_price_history": prices is not None,
             "entry_reference_date": entry_date.isoformat() if entry_date is not None else None,
             "available_after": context["available_after"].isoformat() if context["available_after"] else None,
         }
         for h in horizons:
-            rec[f"fwd_ret_{h}d"] = (_forward_return_business_days(prices, asof_eff, h, entry_date=entry_date)
-                                    if entry_date is not None else None)
+            if window is None:
+                value, reason = None, missing_reason
+            else:
+                value, reason = _window_return(window, h)
+            rec[f"fwd_ret_{h}d"] = value
+            rec[f"fwd_ret_{h}d_missing_reason"] = reason
         rows.append(rec)
 
     fwd = pd.DataFrame(rows)
@@ -351,7 +395,7 @@ def run_single_snapshot(
             eligible = merged[merged[flag].astype(str).str.lower().eq("true")].copy()
             eligible["registration"] = route
             for h in horizons:
-                lane_rows.append(_lane_stats_single(eligible, "registration", f"fwd_ret_{h}d"))
+                lane_rows.append(_lane_stats_single(eligible, "registration", f"fwd_ret_{h}d", expected_lane=route))
     elif lane_col in merged.columns:
         for h in horizons:
             lane_rows.append(_lane_stats_single(merged, lane_col, f"fwd_ret_{h}d"))
@@ -402,6 +446,9 @@ def pool_lane_stats(lane_frames: List[pd.DataFrame]) -> pd.DataFrame:
         worst=("worst", "min"),
         best=("best", "max"),
         total_n=("n", "sum"),
+        target_count=("target_count", "sum"),
+        evaluated_count=("evaluated_count", "sum"),
+        missing_count=("missing_count", "sum"),
     )
     for c in ("mean_return", "median_return", "hit_rate", "worst", "best"):
         out[c] = out[c].round(4)
@@ -487,19 +534,27 @@ def main(argv: Optional[List[str]] = None) -> int:
     fwd_all = _concat_nonempty(all_fwd)
     ic_all = _concat_nonempty(all_ic)
     lane_all = _concat_nonempty(all_lane)
-
-    if not fwd_all.empty:
-        fwd_all.to_csv(outdir / "per_stock_returns.csv", index=False, encoding="utf-8-sig")
-    if not ic_all.empty:
-        ic_all.to_csv(outdir / "ic_per_snapshot.csv", index=False, encoding="utf-8-sig")
-        pooled_ic = pool_ic_summary(all_ic)
-        if not pooled_ic.empty:
-            pooled_ic.to_csv(outdir / "ic_summary.csv", index=False, encoding="utf-8-sig")
-    if not lane_all.empty:
-        lane_all.to_csv(outdir / "lane_stats_per_snapshot.csv", index=False, encoding="utf-8-sig")
-        pooled_lane = pool_lane_stats(all_lane)
-        if not pooled_lane.empty:
-            pooled_lane.to_csv(outdir / "lane_stats.csv", index=False, encoding="utf-8-sig")
+    pooled_ic = pool_ic_summary(all_ic)
+    pooled_lane = pool_lane_stats(all_lane)
+    return_columns = [column for h in horizons for column in
+                      (f"fwd_ret_{h}d", f"fwd_ret_{h}d_missing_reason")]
+    counts = ["target_count", "evaluated_count", "missing_count"]
+    tables = [
+        ("per_stock_returns.csv", fwd_all, ["code", "name", "asof", "snapshot", "run_id", "has_price_history",
+                                            "entry_reference_date", "available_after", *return_columns]),
+        ("ic_per_snapshot.csv", ic_all, ["asof", "snapshot", "score", "horizon_days", "n", "ic_spearman"]),
+        ("ic_summary.csv", pooled_ic, ["score", "horizon_days", "n_snapshots", "mean_ic", "median_ic",
+                                       "pos_ratio", "total_n"]),
+        ("lane_stats_per_snapshot.csv", lane_all, ["asof", "snapshot", "lane", "horizon_col", "n", *counts,
+                                                   "hit_rate", "mean_return", "median_return", "stdev", "worst", "best"]),
+        ("lane_stats.csv", pooled_lane, ["lane", "horizon_col", "n_snapshots", "mean_return", "median_return",
+                                         "hit_rate", "worst", "best", "total_n", *counts]),
+    ]
+    for name, frame, empty_columns in tables:
+        # A run with no mature horizons must replace the preceding run's statistics too.
+        if frame.empty:
+            frame = pd.DataFrame(columns=empty_columns)
+        frame.to_csv(outdir / name, index=False, encoding="utf-8-sig")
 
     meta = {
         "ran_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -515,20 +570,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         "entry_basis": "close_of_first_session_opening_after_cutoff_and_report_generation",
         "horizon_basis": "elapsed_sessions_after_entry_reference_close",
         "return_basis": "split_adjusted_gross_close_to_close" if price_snapshot else "legacy_csv_close_to_close",
-        "n_codes_with_prices": int(fwd_all["code"].nunique()) if not fwd_all.empty else 0,
+        "n_codes_with_prices": int(fwd_all.loc[fwd_all["has_price_history"], "code"].nunique()) if not fwd_all.empty else 0,
     }
     (outdir / "run_meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
 
-    if not ic_all.empty:
-        pooled = pool_ic_summary(all_ic)
-        if not pooled.empty:
-            print("\n=== IC summary (pooled) ===")
-            print(pooled.to_string(index=False))
-    if not lane_all.empty:
-        pooled = pool_lane_stats(all_lane)
-        if not pooled.empty:
-            print("\n=== Lane stats (pooled) ===")
-            print(pooled.to_string(index=False))
+    if not pooled_ic.empty:
+        print("\n=== IC summary (pooled) ===")
+        print(pooled_ic.to_string(index=False))
+    if not pooled_lane.empty:
+        print("\n=== Lane stats (pooled) ===")
+        print(pooled_lane.to_string(index=False))
 
     print(f"\n[OK] artifacts written under: {outdir}")
     return 0
