@@ -367,7 +367,7 @@ def test_invalid_or_ambiguous_rc_config_is_rejected(overrides):
 
 def test_thresholds_and_weights_are_explicit_configurable_and_do_not_mutate_defaults():
     rules = UniverseConfig.from_mapping({"A_MIN_SALES_CAGR": .04,
-                                        "A_WEIGHT_GROWTH": 40., "A_WEIGHT_VALUATION": 20.})
+                                        "A_WEIGHT_GROWTH": 35., "A_WEIGHT_VALUATION": 20.})
     assert UniverseConfig().A_MIN_SALES_CAGR == .03
     result = evaluate(candidate(sales_cagr=.035), rules)
     assert result["registration_a_status"] == "excluded"

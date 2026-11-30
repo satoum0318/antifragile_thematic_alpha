@@ -66,7 +66,7 @@ def main():
     parser = argparse.ArgumentParser(description="Convenience runner for JQuamtsScreeningBot.py")
     parser.add_argument("--phase",
                         choices=["screen", "show-report", "status", "update", "collect", "collect_all",
-                                 "analyze", "single", "interactive", "fields-audit", "cache-audit", "sector-update",
+                                 "analyze", "single", "interactive", "fields-audit", "cache-audit", "cache-gc", "sector-update",
                                  "margin_refresh", "margin_analyze"],
                         default=DEFAULT_PHASE)
     parser.add_argument("--top", type=int, default=DEFAULT_TOP)

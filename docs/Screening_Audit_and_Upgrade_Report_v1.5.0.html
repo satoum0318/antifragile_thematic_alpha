@@ -1,0 +1,413 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>J-Quants Standard スクリーナー 監査・期待値改善レポート (v1.5.0)</title>
+<style>
+  :root {
+    --bg: #0f172a;
+    --surface: #1e293b;
+    --surface-2: #263449;
+    --border: #334155;
+    --text: #e2e8f0;
+    --muted: #94a3b8;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 0;
+    font-family: "Segoe UI", "Hiragino Sans", "Yu Gothic UI", "Meiryo", sans-serif;
+    background: var(--bg); color: var(--text); line-height: 1.7;
+  }
+  .container { max-width: 1180px; margin: 0 auto; padding: 32px 24px 72px; }
+  header {
+    background: linear-gradient(135deg, #0f172a 0%, #1e293b 60%, #172554 100%);
+    border: 1px solid var(--border); border-radius: 16px; padding: 32px 36px; margin-bottom: 28px;
+  }
+  header h1 { margin: 0 0 10px; font-size: 1.9rem; letter-spacing: 0.01em; color: #f8fafc; }
+  header p.subtitle { margin: 0 0 18px; color: var(--muted); font-size: 0.98rem; }
+  .meta-badges { display: flex; flex-wrap: wrap; gap: 10px; }
+  .badge {
+    display: inline-block; padding: 4px 12px; border-radius: 999px;
+    font-size: 0.82rem; font-weight: 600; background: var(--surface-2); border: 1px solid var(--border);
+  }
+  .badge.accent { color: var(--accent); border-color: rgba(56,189,248,0.4); }
+  .badge.green { color: var(--green); border-color: rgba(52,211,153,0.4); }
+  .badge.amber { color: var(--amber); border-color: rgba(251,191,36,0.4); }
+  .badge.red { color: var(--red); border-color: rgba(248,113,113,0.4); }
+
+  h2 {
+    margin: 40px 0 16px; padding-bottom: 8px; border-bottom: 2px solid var(--border);
+    font-size: 1.38rem; color: #f8fafc;
+  }
+  h3 { margin: 24px 0 10px; font-size: 1.08rem; color: var(--accent); }
+  p { margin: 0 0 12px; }
+
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 16px; margin: 20px 0 28px;
+  }
+  .kpi {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px 20px;
+  }
+  .kpi .label { font-size: 0.82rem; color: var(--muted); margin-bottom: 6px; }
+  .kpi .value { font-size: 1.55rem; font-weight: 700; color: #f8fafc; }
+  .kpi .delta { font-size: 0.86rem; margin-top: 4px; font-weight: 600; }
+  .delta.up { color: var(--green); }
+  .delta.warn { color: var(--amber); }
+  .delta.bad { color: var(--red); }
+
+  .card {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 12px;
+    padding: 22px 24px; margin-bottom: 18px;
+  }
+  .card.sev-s { border-left: 4px solid var(--red); }
+  .card.sev-a { border-left: 4px solid var(--amber); }
+  .card.sev-b { border-left: 4px solid var(--accent); }
+  .card.good { border-left: 4px solid var(--green); }
+
+  .tag-row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+  .sev-pill {
+    font-size: 0.75rem; font-weight: 700; padding: 2px 10px; border-radius: 6px; text-transform: uppercase;
+  }
+  .sev-pill.s { background: rgba(248,113,113,0.16); color: var(--red); }
+  .sev-pill.a { background: rgba(251,191,36,0.16); color: var(--amber); }
+  .sev-pill.b { background: rgba(56,189,248,0.16); color: var(--accent); }
+  .sev-pill.done { background: rgba(52,211,153,0.16); color: var(--green); }
+
+  table {
+    width: 100%; border-collapse: collapse; margin: 14px 0 20px; font-size: 0.88rem;
+    background: var(--surface); border-radius: 10px; overflow: hidden;
+  }
+  th, td { padding: 10px 12px; border-bottom: 1px solid var(--border); text-align: left; }
+  th { background: var(--surface-2); color: #f8fafc; font-weight: 600; }
+  td.num, th.num { text-align: right; font-variant-numeric: tabular-nums; }
+  tr:hover td { background: rgba(56,189,248,0.05); }
+
+  code {
+    background: #0b1220; color: #7dd3fc; padding: 2px 6px; border-radius: 5px;
+    font-family: Consolas, "Cascadia Code", monospace; font-size: 0.86em;
+  }
+  pre {
+    background: #0b1220; border: 1px solid var(--border); border-radius: 10px;
+    padding: 14px 16px; overflow-x: auto; font-size: 0.84rem; color: #cbd5e1;
+  }
+  .bar-chart { margin: 16px 0; }
+  .bar-row { display: flex; align-items: center; margin-bottom: 10px; gap: 12px; font-size: 0.86rem; }
+  .bar-label { width: 250px; flex-shrink: 0; color: var(--text); }
+  .bar-track { flex: 1; background: #0b1220; height: 22px; border-radius: 6px; overflow: hidden; position: relative; }
+  .bar-fill { height: 100%; border-radius: 6px; display: flex; align-items: center; padding-left: 8px; font-size: 0.78rem; font-weight: 700; color: #0f172a; }
+  .bar-fill.green { background: linear-gradient(90deg, #10b981, #34d399); }
+  .bar-fill.blue { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+  .bar-fill.amber { background: linear-gradient(90deg, #d97706, #fbbf24); }
+  .bar-fill.red { background: linear-gradient(90deg, #dc2626, #f87171); }
+  .bar-val { width: 110px; text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+
+  .two-col { display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr)); gap: 18px; }
+  .callout {
+    background: rgba(56,189,248,0.08); border: 1px solid rgba(56,189,248,0.3);
+    border-radius: 10px; padding: 14px 18px; margin: 14px 0; font-size: 0.92rem;
+  }
+  ul { margin: 6px 0 12px 20px; padding: 0; }
+  li { margin-bottom: 6px; }
+  footer { margin-top: 48px; padding-top: 16px; border-top: 1px solid var(--border); color: var(--muted); font-size: 0.84rem; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <h1>J-Quants Standard スクリーナー 監査・期待値改善レポート</h1>
+    <p class="subtitle">全ソースコード・仕様書・ローカル凍結キャッシュ（3,690銘柄／過去30ラン／6年分データ）の徹底監査と、v1.5.0 全面改訂による定量的改善検証</p>
+    <div class="meta-badges">
+      <span class="badge accent">コード版: v1.5.0 (旧: v1.4.0-rc3)</span>
+      <span class="badge accent">登録候補仕様: JQ-UNIVERSE-AB-2.0</span>
+      <span class="badge accent">基礎データ仕様: JQ-STD-CORRECTED-1.2</span>
+      <span class="badge green">オフライン回帰テスト: 373 passed</span>
+      <span class="badge amber">監査基準スナップショット: 2026-11-24</span>
+    </div>
+  </header>
+
+  <section>
+    <h2>1. エグゼクティブサマリー（Before vs After 実測）</h2>
+    <p>本システムは、厳格な Point-in-Time (PIT) 監査、欠測を安全側へ補完しない契約、分割・併合とライツイシューの調整係数分離、完全オフライン再現性、外部売買Bot (<code>stock_vwap_v1_2</code>) との責務分離という極めて堅牢な土台を持っています。一方で、コードと実データの突き合わせにより、<strong>大型優良株の53%を脱落させていた逆選択バグ級仕様</strong>、<strong>2Q単体予想修正による上方修正率消失バグ</strong>、<strong>株主優待クロス取引によるB枠汚染と19回連続0件問題</strong>、<strong>割安性採点の識別力喪失と未活用キャッシュ資産</strong>、<strong>外部BotのSMA50/場中ストップとの不整合</strong>、そして<strong>毎日約60分の収集時間と20GB超のストレージ肥大化</strong>を特定し、v1.5.0 で全面改修しました。</p>
+
+    <div class="kpi-grid">
+      <div class="kpi">
+        <div class="label">大型・流動株の年次比較可能率 (925社中)</div>
+        <div class="value">41.6% → 94.5%</div>
+        <div class="delta up">+489社復帰 (385 → 874社)</div>
+      </div>
+      <div class="kpi">
+        <div class="label">A枠 正式適格候補 (2026-11-24)</div>
+        <div class="value">3社 → 15社</div>
+        <div class="delta up">高マージン優良株救済 &amp; 超高ボラ保護</div>
+      </div>
+      <div class="kpi">
+        <div class="label">B枠 正式適格 / 参考候補</div>
+        <div class="value">0社 → 2社</div>
+        <div class="delta up">履歴19回連続0件を解消 (参考 6 → 24社)</div>
+      </div>
+      <div class="kpi">
+        <div class="label">Q6 合格率 (自己株控除後実質株数)</div>
+        <div class="value">10.7% → 58.1%</div>
+        <div class="delta up">109 → 524 / 902社 (形骸化を是正)</div>
+      </div>
+      <div class="kpi">
+        <div class="label">オフライン分析速度 (925社検証)</div>
+        <div class="value">8.5分超 → 2.3分</div>
+        <div class="delta up">iterrows除去で約4倍高速化</div>
+      </div>
+      <div class="kpi">
+        <div class="label">信用残 日次更新APIコール数</div>
+        <div class="value">3,690回 → ~7回</div>
+        <div class="delta up">published_date差分取得 (~60分 → 1分未満)</div>
+      </div>
+    </div>
+
+    <div class="card good">
+      <h3>同一スナップショット（2026-11-24・流動大型925社）での Before / After 定量比較</h3>
+      <table>
+        <thead>
+          <tr>
+            <th>評価指標</th>
+            <th class="num">v1.4.0-rc3 (Before)</th>
+            <th class="num">v1.5.0 (After)</th>
+            <th>主な改善要因</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><code>annual_comparable == True</code> (925社中)</td>
+            <td class="num">385社 (41.6%)</td>
+            <td class="num"><strong>874社 (94.5%)</strong></td>
+            <td><code>SigChgInC</code>/<code>MatChgSub</code> をハード除外から警告分離</td>
+          </tr>
+          <tr>
+            <td><code>Q6</code> 合格数 (n=7母集団)</td>
+            <td class="num">109社</td>
+            <td class="num"><strong>524 / 902社 (58.1%)</strong></td>
+            <td>自己株式 (<code>TrShFY</code>) 控除後の実質流通株数非増加へ統一</td>
+          </tr>
+          <tr>
+            <td><code>earnings_quality_flag == watch</code> (ハード保留)</td>
+            <td class="num">157社</td>
+            <td class="num"><strong>79社</strong> (別途caution 78社)</td>
+            <td>キャッシュ裏付けのある軽微ブリッジ乖離を2段階分離</td>
+          </tr>
+          <tr>
+            <td><code>forecast_revision_rate</code> 算出可能数 (925社中)</td>
+            <td class="num">807社</td>
+            <td class="num"><strong>826社 (+19社)</strong></td>
+            <td>2Q単体予想修正による前回予想比消失バグを修正</td>
+          </tr>
+          <tr>
+            <td>A枠 正式適格候補数</td>
+            <td class="num">3社</td>
+            <td class="num"><strong>15社</strong></td>
+            <td>大型優良株復帰・高マージンPS上限緩和(+2社)・超高ボラ自動保護</td>
+          </tr>
+          <tr>
+            <td>B枠 正式適格 / B参考候補数</td>
+            <td class="num">0社 / 6社</td>
+            <td class="num"><strong>2社 / 24社</strong></td>
+            <td>出来高比閾値適正化(0.15)・優待クロス18社分離・B専用過熱帯(30%)</td>
+          </tr>
+          <tr>
+            <td>市場 <code>risk_off</code> 時の超高ボラ自動保護 (A枠)</td>
+            <td class="num">0社 (未実装)</td>
+            <td class="num"><strong>260社を自動保留</strong></td>
+            <td>旧A#2 <code>1980 ダイダン</code> (年率ボラ87.7%, ATR 6.5%) 等を保護</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>2. 発見した構造的欠陥・バグと v1.5.0 での修正内容</h2>
+
+    <div class="card sev-s">
+      <div class="tag-row">
+        <span class="sev-pill s">優先度 S / 最大の発見</span>
+        <span class="sev-pill done">v1.5.0 修正済</span>
+      </div>
+      <h3>指摘 #1: <code>SigChgInC</code> / <code>MatChgSub</code> ハード除外による大型優良株 52.9% の逆選択</h3>
+      <p><strong>原因箇所</strong>: <code>JQuamtsScreeningBot.py</code> の <code>consecutive()</code> および <code>interim_operating_growth()</code>。</p>
+      <p><strong>実データ証拠</strong>: 流動性・時価総額500億円以上の非金融普通株 925社のうち、実に <strong>489社（52.9%）</strong> が12か月通常期・同一連結区分・同一会計基準・日付連続をすべて満たしているにもかかわらず、過去3期に1回でも子会社異動（<code>SigChgInC</code> / <code>MatChgSub</code>）があったことだけを理由に <code>annual_comparable=False</code>（<code>data_review</code>）へ門前払いされていました。4期必要な <code>sales_cagr</code> では <strong>509社（55.0%）</strong> が欠測していました。</p>
+      <div class="bar-chart">
+        <div class="bar-row">
+          <div class="bar-label">v1.4.0-rc3 比較可能 (3期)</div>
+          <div class="bar-track"><div class="bar-fill red" style="width:41.6%">41.6%</div></div>
+          <div class="bar-val">385 / 925社</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">v1.5.0 比較可能 (3期)</div>
+          <div class="bar-track"><div class="bar-fill green" style="width:94.5%">94.5%</div></div>
+          <div class="bar-val">874 / 925社</div>
+        </div>
+      </div>
+      <p><strong>犠牲になっていた代表銘柄</strong>: トヨタ自動車、ソニーG、リクルートHD、日立製作所、ソフトバンクG、三菱商事、伊藤忠商事、NTT、三井物産、KDDI、任天堂、信越化学、JT、三菱電機、HOYA、ダイキン工業 等。成長・M&amp;A積極企業ほど脱落する深刻な逆選択でした。</p>
+      <p><strong>v1.5.0 修正</strong>: <code>SigChgInC</code> / <code>MatChgSub</code> をハード除外から <code>consolidation_scope_changed</code> / <code>consolidation_scope_flags</code> 警告へ降格（会計基準変更・連結/非連結切替・変則決算・日付欠落のハード除外は厳格維持）。併せて総資産YoY +40%超の M&amp;A 膨張を <code>ma_asset_expansion_watch</code> として質的監視します。</p>
+    </div>
+
+    <div class="card sev-s">
+      <div class="tag-row">
+        <span class="sev-pill s">優先度 S / 明確な実装バグ</span>
+        <span class="sev-pill done">v1.5.0 修正済</span>
+      </div>
+      <h3>指摘 #2: 2Q単体・配当のみの業績予想修正で <code>forecast_revision_rate</code> が消失するバグ</h3>
+      <p><strong>原因箇所</strong>: <code>JQuamtsScreeningBot.py</code> の <code>guidance_row()</code> / <code>guidance()</code>。</p>
+      <p><strong>実データ証拠</strong>: <code>6101 ツガミ</code> は5月・7月に通期予想純利益170億円を公表した後、10月20日に <strong>2Q累計予想のみ修正（通期列 <code>FNP</code> 空欄）</strong> の <code>EarnForecastRevision</code> を出し、11月12日に通期予想を225億円（<strong>+32.4%上方修正</strong>）へ引き上げました。旧コードは直前の <code>times[1]</code> だけを見て <code>previous_status='ambiguous'</code> と打ち切っていたため、925社中 <strong>27社</strong>（宝HD +46.2%、東レ +22.2%、コーエーテクモ +19.4%、日本製紙 -500% 等）の前回予想比が消失していました。</p>
+      <p><strong>v1.5.0 修正</strong>: 通期予想列が全空欄かつ撤回フラグなしで、2Q累計列（<code>F*2Q</code>）または配当予想列のみに数値がある修正行を通期予想ストリームから除外。前回予想は直近の有効な同一対象FY予想へ遡及比較し、同時に <strong>本業の予想売上 (<code>FSales</code>/<code>NxFSales</code>)・予想営業利益 (<code>FOP</code>/<code>NxFOP</code>)・予想OP修正率 (<code>forecast_op_revision_rate</code>)</strong> を抽出します。</p>
+    </div>
+
+    <div class="card sev-s">
+      <div class="tag-row">
+        <span class="sev-pill s">優先度 S / B枠機能不全</span>
+        <span class="sev-pill done">v1.5.0 修正済</span>
+      </div>
+      <h3>指摘 #3: B枠19回連続0件の真因 ― 優待クロス汚染・閾値の市場乖離・A枠制限の流用</h3>
+      <p><strong>実データ証拠</strong>:</p>
+      <ul>
+        <li><strong>出来高比閾値の乖離</strong>: 流動大型921社における <code>margin_short_to_volume_20bd</code> は中央値 <strong>0.07</strong>、75%点 <strong>0.18</strong>、90%点 <strong>0.40</strong>。旧基準 <code>&gt;= 1.0</code> は上位 <strong>2.6%（24社）</strong> のみで、B高成長9社の最大値は <code>0.264</code> でした。</li>
+        <li><strong>株主優待クロスによる汚染</strong>: 旧基準 <code>&gt;= 1.0</code> を満たした24社の大半は11月・12月権利確定の優待銘柄（象印マホービン：一般売残比率 <strong>92.6%</strong>、コロワイド <strong>92.9%</strong>、ブロンコビリー <strong>100.0%</strong>、SRS HD <strong>81.7%</strong>、クリレスHD <strong>76.9%</strong>、アルペン売残+1,870%）。現物買い＋一般信用売りのクロス取引は権利落ち翌日に現渡しで自動消滅し、踏み上げ期待値はゼロです。</li>
+        <li><strong>A枠向け制限の誤適用</strong>: <code>eps_growth &gt; 80%</code> / <code>PEG &lt; 0.10</code> や <code>MA200乖離 &gt; 15%</code> の一律保留により、本業絶好調のハイグロース（アドバンテスト OP+119%、AIメカテック OP+177%、コナミG、朝日インテック）がB枠・B参考候補から自動排除されていました。</li>
+      </ul>
+      <p><strong>v1.5.0 修正</strong>: (1) 出来高比閾値を市場実態（上位約25%）の <code>0.15</code> へ改訂、(2) <code>jq_margin.py</code> に制度信用売残ベース出来高比・変化率を追加し、一般信用偏重（&gt;=75%）の優待クロス疑い（実測18社）を自動検出して制度信用売残のみで再判定、(3) 機関投資家空売り報告（<code>short_report_observed_ratio_sum</code>）を補助需給スコアへ統合、(4) B枠のMA200乖離上限を <code>30%</code> へ分離し、本業OP成長・営業CF裏付けがある高成長株の一過性誤除外を解消しました。</p>
+    </div>
+
+    <div class="card sev-s">
+      <div class="tag-row">
+        <span class="sev-pill s">優先度 S / 期待値構造</span>
+        <span class="sev-pill done">v1.5.0 修正済</span>
+      </div>
+      <h3>指摘 #4: A枠バリュエーションの識別力喪失・高マージン株誤殺・未活用の高ICデータ宝庫</h3>
+      <p><strong>実データ証拠</strong>:</p>
+      <ul>
+        <li><strong><code>per_forward</code> 100%死文化</strong>: A成長条件が <code>forward_np_change &gt;= +5%</code> を要求するため、成長A通過89社の <strong>100%（89/89社）</strong> で <code>min(実績NP, 予想NP) = 実績NP</code> が選ばれ、予想PERが採点に一度も使われていませんでした。</li>
+        <li><strong>PER識別力の潰れ</strong>: 旧式 <code>1 - per / 60</code>（配点7.5点）では、PER 8倍と15倍の差がわずか <strong>0.87点</strong> しかつきませんでした。</li>
+        <li><strong><code>PS &lt;= 2.0</code> 一律カットの副作用</strong>: A成長・品質通過46社のうち <strong>20社（43.5%）</strong> が <code>PS &gt; 2.0</code> で除外され、うち10社は営業利益率16〜37%・予想PER 10〜20倍の高収益優良企業（PILLAR、日本電子材料、ウイングアーク1st、扶桑化学、日本M&amp;Aセンター等）。結果としてA適格は低マージン・シクリカル業種に偏っていました。</li>
+        <li><strong>キャッシュ済みの未活用資産</strong>: <code>/equities/valuation</code> から毎回取得済みの <code>PBR</code>(99.9%)・<code>ROE</code>(98.6%)・<code>FwdROE</code>(95.2%)・<code>FwdPER</code>(94.3%) がすべて破棄され、<code>/fins/summary</code> の <code>FOP</code>/<code>NxFOP</code>(93%)・<code>CFI</code>(99.8%→FCF) も未使用でした。</li>
+      </ul>
+      <div class="callout">
+        <strong>探索的多時点ファクターIC分析（2022-12〜2025-06の6時点、流動大型約925社・生存バイアス制約つき参考値）</strong>:<br>
+        6か月(126d) / 12か月(252d) の平均Spearman IC上位は、<strong>予想益回り 1/FwdPER (+0.191 / +0.257, ICIR 1.77)</strong>、<strong>低PBR 1/PBR (+0.190 / +0.277, ICIR 1.69)</strong>、<strong>低PS 1/PS (+0.181 / +0.243, ICIR 2.01)</strong>、<strong>予想OP利回り (+0.177 / +0.244, ICIR 1.83)</strong>、<strong>FCF利回り (+0.043 / +0.068, 252d勝率100%)</strong>。一方、保守的期初予想バイアスのある単純 <code>forward_np_change</code> 単体は <code>-0.028 / -0.038</code> であり、実績OP成長や予想上方修正率との組み合わせが有効でした。
+      </div>
+      <p><strong>v1.5.0 修正</strong>: A枠に高マージン優良株のPS上限緩和（営業利益率15%以上かつ予想PER 25倍以下ならPS 4.5まで許容）、予想PER主評価＋益回り非線形スコア＋業種相対PS＋PBR＋FCF利回りの複合バリュー採点（重み25→30）、本業予想OP・中間OP・上方修正率の成長反映、および低ボラ・財務バッファのディフェンス軸（10点）を導入しました。</p>
+    </div>
+
+    <div class="two-col">
+      <div class="card sev-s">
+        <div class="tag-row"><span class="sev-pill s">優先度 S</span><span class="sev-pill done">v1.5.0 修正済</span></div>
+        <h3>指摘 #5: Q6 形骸化 &amp; <code>earnings_quality_watch</code> 過剰保留</h3>
+        <ul>
+          <li><strong>Q6</strong>: 自己株式を消却せず保有する日本企業では <code>ShOutFY</code> 厳密減少の合格率が <strong>10.7%</strong> に低迷。取得済み <code>TrShFY</code> を控除した実質流通株数の非増加（原著Piotroski EQ_OFFER準拠）へ改訂し、合格率 <strong>58.1%</strong> へ正常化。</li>
+          <li><strong>利益品質</strong>: 1,033社一律保留の93%を占めた <code>NP/OdP</code> 異常を2段階分離。<code>accrual &gt; 0.12</code> や極端乖離（&lt;0.25 / &gt;1.25）は <code>watch</code>（保留）、営業CF裏付けのある軽微乖離（0.25〜0.45 / 0.90〜1.25）は <code>caution</code>（警告のみ・採用可）へ分離。</li>
+        </ul>
+      </div>
+
+      <div class="card sev-a">
+        <div class="tag-row"><span class="sev-pill a">優先度 A</span><span class="sev-pill done">v1.5.0 修正済</span></div>
+        <h3>指摘 #6: 外部TradingBot (<code>stock_vwap_v1_2</code>) 不整合 &amp; 低ボラ軸欠如</h3>
+        <ul>
+          <li>外部Botは <code>close &gt; SMA50 &amp; SMA200</code>（2日連続）でLONG、<code>close &lt; SMA50</code>（2日連続）でEXIT、さらに場中STOPは5分ATR / 1.5%下限。</li>
+          <li>旧A適格3社のうち、A#3 <code>1939 四電工</code> は <strong>既に2日連続SMA50割れ（EXIT相当）</strong>、A#2 <code>1980 ダイダン</code> は <strong>年率ボラ87.7%・日次ATR14 6.5%</strong>（場中ストップで往復ビンタ必至）でした。</li>
+          <li><strong>v1.5.0 修正</strong>: <code>ma_50</code>、<code>atr_14_pct</code>、<code>sma50_200_long_2d</code>、<code>sma50_exit_2d</code> を実装し、<code>risk_off</code> 時の超高ボラ保留およびレポートの業種集中警告を追加。</li>
+        </ul>
+      </div>
+    </div>
+
+    <div class="two-col">
+      <div class="card sev-a">
+        <div class="tag-row"><span class="sev-pill a">優先度 A</span><span class="sev-pill done">v1.5.0 修正済</span></div>
+        <h3>指摘 #7: <code>backtest_ic.py</code> の統計的検証力不足</h3>
+        <ul>
+          <li>旧版は絶対リターンのみ、ICは適格銘柄（N=0〜9）限定でほぼ <code>None</code>、日次重複シグナルをそのまま合算、MAE/MFE未出力でした。</li>
+          <li><strong>v1.5.0 修正</strong>: 凍結TOPIXによる <strong>TOPIX超過リターン</strong>、全ユニバース対象クロスセクションIC（<code>ic_universe_summary.csv</code>）、5分位スプレッド（<code>quintile_stats.csv</code>）、重複排除イベント集計（<code>lane_stats_dedup.csv</code>）、<strong>MAE / MFE / 外部Bot SMA50-2日割れEXIT近似</strong> を実装。</li>
+        </ul>
+      </div>
+
+      <div class="card sev-b">
+        <div class="tag-row"><span class="sev-pill b">優先度 B</span><span class="sev-pill done">v1.5.0 修正済</span></div>
+        <h3>指摘 #8・#9: 収集時間・更新漏れ・ストレージ 20GB 爆発対策</h3>
+        <ul>
+          <li><strong>信用残 日次差分取得</strong>: 3,690回ループ（~60分）→ <code>published_date</code> 差分取得（~7回・1分未満）へ高速化（未対応・初回は自動フォールバック）。</li>
+          <li><strong>未更新・欠測修正</strong>: 9/11時点で止まっていた <code>short-sale-report</code> を日次更新へ追加。カレンダー先読みを+45日→+150日へ拡大（510社の決算予定誤「未評価」を解消）。30日全履歴更新を20〜30日で銘柄ハッシュ分散ローリング化。</li>
+          <li><strong>ストレージ対策</strong>: 2.5か月で20.1GB・56万ファイルに達したキャッシュに <strong>2文字シャーディング（後方互換）</strong> と安全な <code>--phase cache-gc</code> を実装。完全重複していた <code>screening_offline_{run_id}.csv</code> を削減し、<code>generate_detailed_report.py</code> の3088ハードコードを撤廃・汎用化。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>3. v1.5.0 実測候補サンプル（2026-11-24 凍結スナップショット）</h2>
+    <p>同一の2026-11-24データ（TOPIX <code>risk_off</code> 局面）を v1.5.0 で再評価した結果、A適格は3社から15社へ多様化し、高ボラ銘柄（ダイダン等）が自動保護され、B正式適格も初めて2社選出されました。</p>
+
+    <h3>A枠 上位10銘柄（割安・財務良好・成長・ディフェンス）</h3>
+    <table>
+      <thead>
+        <tr>
+          <th class="num">順位</th><th>コード</th><th>銘柄名</th><th>業種</th>
+          <th class="num">候補点</th><th class="num">PS</th><th class="num">予想PER</th><th class="num">PBR</th>
+          <th class="num">FCF利回り</th><th class="num">3年CAGR</th><th class="num">営業増益</th>
+          <th class="num">ATR14%</th><th>SMA50/200参考</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td class="num">1</td><td><code>7239</code></td><td>タチエス</td><td>輸送用機器</td><td class="num">86.90</td><td class="num">0.29</td><td class="num">2.6</td><td class="num">0.60</td><td class="num">12.6%</td><td class="num">3.4%</td><td class="num">20.6%</td><td class="num">3.2%</td><td>中立</td></tr>
+        <tr><td class="num">2</td><td><code>7419</code></td><td>ノジマ</td><td>小売業</td><td class="num">86.36</td><td class="num">0.39</td><td class="num">7.1</td><td class="num">1.44</td><td class="num">14.0%</td><td class="num">16.2%</td><td class="num">20.1%</td><td class="num">2.8%</td><td>LONG相当</td></tr>
+        <tr><td class="num">3</td><td><code>8016</code></td><td>オンワードHD</td><td>繊維製品</td><td class="num">82.86</td><td class="num">0.45</td><td class="num">9.5</td><td class="num">1.10</td><td class="num">13.8%</td><td class="num">10.4%</td><td class="num">14.3%</td><td class="num">2.5%</td><td>LONG相当</td></tr>
+        <tr><td class="num">4</td><td><code>2730</code></td><td>エディオン</td><td>小売業</td><td class="num">81.21</td><td class="num">0.34</td><td class="num">12.1</td><td class="num">1.09</td><td class="num">5.8%</td><td class="num">3.3%</td><td class="num">10.2%</td><td class="num">2.8%</td><td>LONG相当</td></tr>
+        <tr><td class="num">5</td><td><code>3034</code></td><td>クオールHD</td><td>小売業</td><td class="num">79.39</td><td class="num">0.30</td><td class="num">11.1</td><td class="num">1.47</td><td class="num">11.0%</td><td class="num">19.6%</td><td class="num">10.0%</td><td class="num">4.3%</td><td>中立</td></tr>
+        <tr><td class="num">6</td><td><code>7947</code></td><td>エフピコ</td><td>化学</td><td class="num">76.33</td><td class="num">1.01</td><td class="num">14.2</td><td class="num">1.45</td><td class="num">5.5%</td><td class="num">4.4%</td><td class="num">17.0%</td><td class="num">3.5%</td><td>LONG相当</td></tr>
+        <tr><td class="num">7</td><td><code>7296</code></td><td>エフ・シー・シー</td><td>輸送用機器</td><td class="num">75.19</td><td class="num">0.76</td><td class="num">11.0</td><td class="num">0.96</td><td class="num">3.2%</td><td class="num">6.0%</td><td class="num">9.2%</td><td class="num">2.9%</td><td>中立</td></tr>
+        <tr><td class="num">8</td><td><code>4665</code></td><td>ダスキン</td><td>サービス業</td><td class="num">72.56</td><td class="num">1.17</td><td class="num">21.5</td><td class="num">1.44</td><td class="num">3.6%</td><td class="num">4.5%</td><td class="num">20.4%</td><td class="num">1.9%</td><td>LONG相当</td></tr>
+        <tr><td class="num">9</td><td><code>1939</code></td><td>四電工</td><td>建設業</td><td class="num">71.62</td><td class="num">1.09</td><td class="num">13.7</td><td class="num">1.49</td><td class="num">4.6%</td><td class="num">3.7%</td><td class="num">9.3%</td><td class="num">3.3%</td><td>EXIT相当(警告)</td></tr>
+        <tr><td class="num">10</td><td><code>6744</code></td><td>能美防災</td><td>電気機器</td><td class="num">68.18</td><td class="num">1.85</td><td class="num">15.5</td><td class="num">1.86</td><td class="num">-0.5%</td><td class="num">9.8%</td><td class="num">17.0%</td><td class="num">3.9%</td><td>LONG相当</td></tr>
+      </tbody>
+    </table>
+    <p style="font-size:0.86rem;color:var(--muted);">※ 11〜15位には <code>4091 日本酸素HD</code>、<code>8060 キヤノンMJ</code>、<code>9020 JR東日本</code>、および高マージンPS上限緩和により救済された <code>3543 コメダHD (PS 2.43)</code>・<code>9435 光通信 (PS 2.36)</code> が適格。</p>
+
+    <h3>B枠 正式適格（2社）および B参考候補 上位5社（全24社）</h3>
+    <table>
+      <thead>
+        <tr>
+          <th>区分</th><th>コード</th><th>銘柄名</th><th>業種</th>
+          <th class="num">点数</th><th class="num">PS</th><th class="num">予想PER</th>
+          <th class="num">3年CAGR</th><th class="num">営業増益</th><th>需給 / 確認事項</th>
+        </tr>
+      </thead>
+      <tbody>
+        <tr><td><span class="sev-pill done">B正式 #1</span></td><td><code>3397</code></td><td>トリドールHD</td><td>小売業</td><td class="num">74.78 / 100</td><td class="num">1.72</td><td class="num">68.4</td><td class="num">14.0%</td><td class="num">22.0%</td><td>売残/出来高 0.35 / 売残変化 +61.3%</td></tr>
+        <tr><td><span class="sev-pill done">B正式 #2</span></td><td><code>3197</code></td><td>すかいらーくHD</td><td>小売業</td><td class="num">65.90 / 100</td><td class="num">1.86</td><td class="num">41.5</td><td class="num">14.7%</td><td class="num">23.9%</td><td>売残/出来高 0.56 / 売残変化 +96.5%</td></tr>
+        <tr><td><span class="sev-pill b">B参考 #1</span></td><td><code>6101</code></td><td>ツガミ</td><td>機械</td><td class="num">67.54 / 70</td><td class="num">1.25</td><td class="num">7.2</td><td class="num">10.8%</td><td class="num">54.9%</td><td>63日モメンタム待ち（+32.4%上方修正復元済）</td></tr>
+        <tr><td><span class="sev-pill b">B参考 #2</span></td><td><code>3923</code></td><td>ラクス</td><td>情報・通信業</td><td class="num">66.59 / 70</td><td class="num">5.55</td><td class="num">12.7</td><td class="num">30.1%</td><td class="num">70.2%</td><td>下降・モメンタム待ち（連結範囲変更復帰）</td></tr>
+        <tr><td><span class="sev-pill b">B参考 #3</span></td><td><code>6227</code></td><td>AIメカテック</td><td>機械</td><td class="num">65.94 / 70</td><td class="num">2.25</td><td class="num">16.0</td><td class="num">31.6%</td><td class="num">177.3%</td><td>本業裏付け付き高成長救済 / モメンタム待ち</td></tr>
+        <tr><td><span class="sev-pill b">B参考 #4</span></td><td><code>6855</code></td><td>日本電子材料</td><td>電気機器</td><td class="num">65.89 / 70</td><td class="num">2.90</td><td class="num">10.4</td><td class="num">12.2%</td><td class="num">58.1%</td><td>下降・モメンタム待ち</td></tr>
+        <tr><td><span class="sev-pill b">B参考 #5</span></td><td><code>9519</code></td><td>レノバ</td><td>電気・ガス業</td><td class="num">65.32 / 70</td><td class="num">0.68</td><td class="num">17.6</td><td class="num">16.3%</td><td class="num">-</td><td>下降・モメンタム待ち</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>4. 今後の検証・中期ロードマップ</h2>
+    <div class="card">
+      <ul>
+        <li><strong>前方検証の継続</strong>: 刷新した <code>backtest_ic.py</code> を用い、v1.5.0（<code>JQ-UNIVERSE-AB-2.0</code>）の複数時点スナップショットを蓄積し、63・126・252営業日のTOPIX超過リターン、MAE/MFE、外部Bot SMA50-EXIT近似リターンをA・B別に定点観測する。</li>
+        <li><strong>金融4業種（170社）専用サブモデル</strong>: すでに <code>/equities/valuation</code> から取得済みの <code>PBR</code>・<code>ROE</code>・<code>FwdROE</code>・<code>FwdPER</code> と <code>NxFDivAnn</code>（予想配当）を用い、一般事業会社とは独立した「金融C枠」を別仕様として検討する。</li>
+        <li><strong>既存キャッシュの段階整理</strong>: <code>python JQuamtsScreeningBot.py --phase cache-gc</code>（ドライラン確認後に <code>--apply-gc</code>）で未参照の中間オブジェクトを安全に回収し、NTFS劣化を防ぐ。</li>
+      </ul>
+    </div>
+  </section>
+
+  <footer>
+    <p>作成日: 2026-11-30 JST / 対象リポジトリ: <code>antifragile_thematic_alpha</code> (コード版 <code>1.5.0</code>) / 本レポートはオフライン監査およびコード改修の記録であり、特定銘柄の売買推奨や将来の収益保証ではありません。</p>
+  </footer>
+</div>
+</body>
+</html>

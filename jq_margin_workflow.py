@@ -148,8 +148,99 @@ def _nonempty_success_ref(bot, store, item):
     return None
 
 
+def _try_published_date_diff(bot, client, snapshot, previous, selected, targets, progress):
+    """Fast path: fetch recent published_date pages (~7 days) instead of 3,690 per-symbol calls.
+
+    Eligible only when a recent complete margin snapshot (<=14 calendar days old)
+    already holds valid histories for every selected code. Any unexpected error
+    falls back cleanly to the per-symbol collector without mutating snapshot.
+    """
+    if not previous or previous.get("status") != "complete":
+        return False
+    prev_end = bot.date(previous.get("window_to"))
+    today = bot.now_jst().date()
+    if prev_end is None or (today - prev_end).days > 14:
+        return False
+    store = client.store
+    prev_symbols = previous.get("symbols") or {}
+    if not all(code in prev_symbols and prev_symbols[code].get("last_attempt_status") == "complete"
+               and prev_symbols[code].get("margin_ref") for code in selected):
+        return False
+    # Re-check 6 calendar days of overlap to capture late corrections.
+    diff_start = min(prev_end, today) - dt.timedelta(days=6)
+    by_api = {targets[code]["api_code"]: code for code in selected}
+    new_rows_by_code = {code: [] for code in selected}
+    raw_refs = []
+    day = diff_start
+    total_days = (today - diff_start).days + 1
+    progress.update(phase="信用残の日次差分一括取得（published_date）", total=total_days, completed=0, code=None)
+    while day <= today:
+        try:
+            blob = client.fetch("markets/margin-interest", {"published_date": str(day)})
+        except (bot.CollectionError, KeyError, AssertionError) as exc:
+            if isinstance(exc, bot.AuthError) and "401" in str(exc):
+                raise
+            bot.LOG.info("[信用残差分フォールバック] published_date取得を通常取得へ切替えます: %s", exc)
+            return False
+        if blob.get("status") != "complete":
+            return False
+        raw_refs.append(store.put(blob))
+        for raw in blob.get("rows", []):
+            code = by_api.get(str(raw.get("Code") or "").strip().upper())
+            if code is not None:
+                new_rows_by_code[code].append(raw)
+        progress.update(completed=(day - diff_start).days + 1)
+        day += dt.timedelta(days=1)
+
+    window_from = bot.date(snapshot["window_from"])
+    observed = bot.now_jst().isoformat()
+    for code in selected:
+        item = snapshot["symbols"][code]
+        api_code = targets[code]["api_code"]
+        old = _read_optional_bundle(bot, store, prev_symbols[code].get("margin_ref"))
+        merged = {}
+        for row in old.get("rows", []):
+            d = bot.date(row.get("Date"))
+            if d is not None and window_from is not None and d < window_from:
+                continue
+            merged[(str(row.get("Code")), str(row.get("Date")))] = row
+        for row in new_rows_by_code[code]:
+            d = bot.date(row.get("Date"))
+            if d is not None and window_from is not None and d < window_from:
+                continue
+            merged[(str(row.get("Code")), str(row.get("Date")))] = row
+        rows_sorted = [merged[k] for k in sorted(merged)]
+        raw_bundle = {
+            "status": "complete", "rows": rows_sorted, "endpoint": "markets/margin-interest",
+            "params": {"published_date_diff_from": str(diff_start), "published_date_diff_to": str(today), "code": api_code},
+            "collected_at": observed, "provenance": "prior_margin_snapshot_plus_published_date_diff",
+            "update_raw_refs": raw_refs,
+        }
+        adapted = adapt_margin_bundle(raw_bundle, api_code, old)
+        accepted = adapted.get("adapter_status") in {"valid", "no_rows"}
+        attempt_status = "complete" if accepted else (adapted.get("adapter_status") or "invalid")
+        raw_ref = store.put(raw_bundle)
+        item.update(
+            margin_ref=store.put(adapted), raw_ref=raw_ref,
+            last_attempt_status=attempt_status, transport_status="complete",
+            collected_at=observed, adapter_status=adapted.get("adapter_status"),
+            adapter_version=adapted.get("adapter_version"),
+        )
+        if accepted:
+            item["last_success_ref"] = item["margin_ref"]
+            snapshot["batch_success_count"] += 1
+        else:
+            snapshot["batch_incomplete_count"] += 1
+            snapshot["errors"].append({"code": code, "status": attempt_status, "reason": adapted.get("adapter_reasons")})
+    snapshot["attempted_codes"] = list(selected)
+    snapshot["collection_mode"] = "published_date_daily_diff"
+    snapshot["diff_window"] = {"from": str(diff_start), "to": str(today)}
+    return True
+
+
 def margin_refresh(bot, client, source_snapshot_id=None, budget=800,
-                   only_codes=None, max_retries=3, reset_pending=False):
+                   only_codes=None, max_retries=3, reset_pending=False,
+                   prefer_daily_diff=False):
     """Collect one bounded checkpoint, preserving a fixed source and date window.
 
     Call again while pending_codes is nonempty. A fresh run always attempts all
@@ -158,11 +249,13 @@ def margin_refresh(bot, client, source_snapshot_id=None, budget=800,
     """
     with MarginProgress(bot.LOG) as progress:
         return _margin_refresh_checkpoint(bot, client, source_snapshot_id, budget,
-                                          only_codes, max_retries, reset_pending, progress)
+                                          only_codes, max_retries, reset_pending, progress,
+                                          prefer_daily_diff=prefer_daily_diff)
 
 
 def _margin_refresh_checkpoint(bot, client, source_snapshot_id, budget,
-                               only_codes, max_retries, reset_pending, progress):
+                               only_codes, max_retries, reset_pending, progress,
+                               prefer_daily_diff=False):
     if budget < 1 or max_retries < 1:
         raise bot.DataError("margin_budget_and_retries_must_be_positive")
     store = client.store
@@ -277,6 +370,12 @@ def _margin_refresh_checkpoint(bot, client, source_snapshot_id, budget,
         else:
             snapshot["calendar_status"] = "complete"
             snapshot.pop("calendar_reason", None)
+
+        if prefer_daily_diff and not journal and _try_published_date_diff(
+                bot, client, snapshot, previous, selected, targets, progress):
+            queue.clear()
+            snapshot["status"] = "partial" if snapshot["batch_incomplete_count"] or snapshot.get("calendar_status") != "complete" else "complete"
+            return snapshot
 
         for code in pending[:budget]:
             item = snapshot["symbols"][code]

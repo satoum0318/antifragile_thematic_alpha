@@ -1,10 +1,10 @@
 # J-Quants Standard版 スクリーニングロジック正本
 
-**仕様ID `JQ-STD-CORRECTED-1.1-rc2`**
+**仕様ID `JQ-STD-CORRECTED-1.2`**
 **作成日：2026-09-11（日本時間）**  
-**改訂日 2026-11-25（日本時間）／コード版 `1.4.0-rc3`**
+**改訂日 2026-11-30（日本時間）／コード版 `1.5.0`**
 **対象：`JQuamtsScreeningBot.py`／J-Quants API V2／Standardプラン・追加アドオンなし**  
-**状態 基礎データ計算・旧方式比較の実装仕様。第0.6節に今回の改訂範囲を記録。投資成績の検証は継続中。**
+**状態 基礎データ計算・旧方式比較の実装仕様。第0.7節にv1.5.0の改訂範囲を記録。投資成績の検証は継続中。**
 
 > 目的は、**仕手株的な一時急騰ではなく、財務の裏づけがある割安株の上昇転換を捉え、その後の持続的上昇と残存上昇余地を評価すること**である。
 > 本版では、既存戦略を土台に、誤計算・不整合・Standardプランに不適合な扱いを修正する。上昇余地と持続性の新指標は、まず診断・検証用として扱う。改善後の収益性は保証しない。
@@ -77,6 +77,17 @@
 ### 0.6 2026-11-25の修正
 
 通期会社予想は会計範囲、対象年度、公表日時を揃え、前回予想比は直前の異なる公表時点と比較する。部分訂正では元の比較可能性フラグと出典を保持する。最新累計期間の営業利益は前年の同じ期間と比較して補足表示する。市場全体の時価総額入力に有効値がない場合は最新結果の公開を止める。
+
+### 0.7 2026-11-30の改訂（コード版 `1.5.0`／`JQ-STD-CORRECTED-1.2`）
+
+実キャッシュ監査に基づき以下を改訂した。
+- `SigChgInC` / `MatChgSub`（子会社異動・連結範囲変更）を `consecutive()` および `interim_operating_growth()` のハード除外から外し、`consolidation_scope_changed` / `consolidation_scope_flags` / `ma_asset_expansion_watch`（総資産YoY+40%超）として監査警告化する。会計基準変更・連結/非連結切替・変則決算・日付欠落のハード除外は維持する。
+- `EarnForecastRevision` で通期列が全空欄かつ2Q累計予想列または配当予想列のみ更新された行を通期予想ストリームから分離し、前回有効通期予想への遡及比較を可能にする。同時に `FSales`/`NxFSales`・`FOP`/`NxFOP`・`FDivAnn`/`NxFDivAnn` を抽出する。
+- `/equities/valuation` から `MktCap` に加え `PBR`・`ROE`・`FwdROE`・`FwdPER`・`PER` を取得し、`FCF = CFO + CFI`・`fcf_yield`・`forward_op_yield`・`earnings_yield_forward` を算出する。
+- `Q6` を自己株式控除後の分割調整済み実質流通株数（`ShOutFY - TrShFY`）の非増加判定へ統一し、`earnings_quality()` を `watch`（保留）と `caution`（キャッシュ裏付けのある軽微な純利益/経常利益比乖離）へ2段階分離する。
+- `technicals()` に `ma_50`・`distance_from_ma50`・`atr_14_pct`・`sma50_200_long_2d`・`sma50_exit_2d` を追加する。
+- `collect_globals()` のカレンダー取得先読みを `+150日` へ拡大し、`update_daily()` に `/markets/short-sale-report` の日次更新を組み込み、報告主体別最新残高の観測合計（`short_report_observed_ratio_sum`）を算出する。
+- `Store` の2文字シャーディング保存（旧フラット形式自動フォールバック互換）と `--phase cache-gc`、`write_run()` の重複CSV削減を実装する。
 
 ## 1. 実行対象・成果物
 

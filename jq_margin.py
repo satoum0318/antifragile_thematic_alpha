@@ -347,10 +347,11 @@ def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str |
            "margin_bridge_business_days": None, "margin_bridge_calendar_days": None}
     metrics = [*FIELD_NAMES.values(), "margin_ratio", "margin_general_short_pct", "margin_value_ratio",
                "margin_short_to_volume_20bd", "margin_long_to_volume_20bd",
+               "margin_std_short_to_volume_20bd",
                "margin_application_age_bd", "margin_publication_age_days",
                "margin_bridge_long_change_pct", "margin_bridge_short_change_pct"]
-    metrics += [f"margin_{side}_change_{n}bd_pct" for side in ("long", "short") for n in (1, 5, 20)]
-    metrics += [f"margin_{side}_change_{n}bd_vol" for side in ("long", "short") for n in (1, 5, 20)]
+    metrics += [f"margin_{side}_change_{n}bd_pct" for side in ("long", "short", "std_short") for n in (1, 5, 20)]
+    metrics += [f"margin_{side}_change_{n}bd_vol" for side in ("long", "short", "std_short") for n in (1, 5, 20)]
     for n in (5, 20):
         out[f"margin_window_start_{n}bd"] = None
         metrics.append(f"margin_price_return_{n}bd_pct")
@@ -508,7 +509,7 @@ def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str |
             else:
                 change, price_reason = None, problem
             set_metric(f"margin_price_return_{n}bd_pct", change, price_reason)
-        for side, field in (("long", "LongVol"), ("short", "ShrtVol")):
+        for side, field in (("long", "LongVol"), ("short", "ShrtVol"), ("std_short", "ShrtStdVol")):
             key = f"margin_{side}_change_{n}bd_pct"
             baseline = _number(selected[window[0]]["normalized_row"].get(field)) if not problem else None
             reason = problem or ("zero_baseline" if baseline == 0 else None)
@@ -548,6 +549,7 @@ def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str |
     turnover_problem = "volume_history_insufficient"
     turnover_value = None
     long_turnover_value = None
+    std_turnover_value = None
     if len(known_sessions) >= 20:
         window = _sessions(days, known_sessions[-20], day)
         turnover_problem = "calendar_unverified" if window is None else _corporate_action_reason(window, prices)
@@ -558,8 +560,12 @@ def margin_diagnostic(bundle: dict, cutoff: dt.datetime, *, expected_code: str |
             elif sum(volumes) == 0:
                 turnover_problem = "zero_volume_denominator"
             else:
-                turnover_value = srt / (sum(volumes) / len(volumes))
-                long_turnover_value = lng / (sum(volumes) / len(volumes))
+                avg_vol = sum(volumes) / len(volumes)
+                turnover_value = srt / avg_vol
+                long_turnover_value = lng / avg_vol
+                std_srt = out.get("margin_short_std")
+                std_turnover_value = (std_srt / avg_vol) if std_srt is not None else None
     set_metric("margin_short_to_volume_20bd", turnover_value, turnover_problem)
     set_metric("margin_long_to_volume_20bd", long_turnover_value, turnover_problem)
+    set_metric("margin_std_short_to_volume_20bd", std_turnover_value, turnover_problem)
     return out

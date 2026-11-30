@@ -71,6 +71,8 @@ def test_real_screening_pipeline_keeps_clocks_inputs_scope_and_publication_consi
             if endpoint == "markets/margin-interest":
                 assert code in originals
                 rows = [] if code == "3001" else margin_rows(code)
+            elif endpoint == "markets/short-sale-report":
+                rows = []
             elif endpoint in {"equities/bars/daily", "fins/summary", "fins/earnings-date"}:
                 kind = {"equities/bars/daily": "prices", "fins/summary": "summary",
                         "fins/earnings-date": "earnings"}[endpoint]

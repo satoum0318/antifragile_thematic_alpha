@@ -38,7 +38,7 @@ def test_reference_keeps_strict_failure_and_scores_only_complete_fundamental_com
     assert result['registration_b_reference_candidate'] is True
     parts = result['registration_b_components']
     assert result['registration_b_reference_score'] == sum(parts[k] for k in ('quality', 'growth', 'valuation'))
-    assert result['registration_b_reference_score_max'] == 75
+    assert result['registration_b_reference_score_max'] == 70
     assert result['registration_is_order_permission'] is False
     assert set(result['registration_b_reference_cautions']) == {
         'short_balance_to_volume_below_threshold', 'short_evidence_missing:short_change_pct',
@@ -97,10 +97,10 @@ def test_strict_eligible_rows_do_not_repeat_in_references():
 
 
 def test_reference_score_respects_configured_weights_without_redistribution():
-    rules = from_mapping({'B_WEIGHT_GROWTH': 35., 'B_WEIGHT_TECHNICAL': 25.})
+    rules = from_mapping({'B_WEIGHT_GROWTH': 30., 'B_WEIGHT_TECHNICAL': 25.})
     result = evaluate(reference_input(), rules)
     assert result['registration_b_reference_candidate'] is True
-    assert result['registration_b_reference_score_max'] == 70
+    assert result['registration_b_reference_score_max'] == 65
     assert result['registration_b_reference_score'] == sum(result['registration_b_reference_components'].values())
 
 
@@ -128,7 +128,7 @@ def test_reference_report_exposes_missing_history_weak_price_and_partial_score()
     assert '通過 1件 / 表示 1件' in report
     assert '正式なB適格候補' in report and '適格 0件' in report
     assert '500,000株' in report and '999,999,999' not in report
-    assert ' / 75' in report and '欠測分の再配点もしません' in report
+    assert ' / 70' in report and '欠測分の再配点もしません' in report
     assert '下降・条件待ち' in report and '-10.0%' in report
     assert '信用履歴不足' in report and '信用売残の根拠不足' in report
     assert 'top_registration_reference_b.csv' in report

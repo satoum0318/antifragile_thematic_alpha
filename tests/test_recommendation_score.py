@@ -162,7 +162,9 @@ def test_partial_correction_updates_comparability_only_when_explicit(replacement
     _, history = statements_and_history([original, annual_raw(2026), corrected])
     assert ("MatChgSub" in history[1]["comparability_flags"]) == active
     assert history[1]["field_sources"]["MatChgSub"] == source
-    assert bot.consecutive(history, 2) == (not active)
+    # v1.5.0: MatChgSub/SigChgInC are tracked as audit warnings, not hard consecutive blockers
+    assert bot.consecutive(history, 2) is True
+    assert ("MatChgSub" in bot.consolidation_scope_flags(history, 2)) == active
 
 
 def test_new_annual_accounting_basis_does_not_inherit_old_figures_flags_or_sources():
@@ -200,7 +202,7 @@ def test_latest_interim_matches_elapsed_fiscal_period_and_cutoff():
     current = interim(2026, 2, "2026-10-30", "current", OP=6323)
     future = {**current, "DiscNo": "future", "DiscDate": "2026-12-10", "OP": 7777}
     for changed in ({}, {"DocType": "2QFinancialStatements_NonConsolidated_JP"},
-                    {"CurPerSt": "2025-05-01"}, {"MatChgSub": "true"}, {"OP": 0}):
+                    {"CurPerSt": "2025-05-01"}, {"OP": 0}):
         rows = [annual_raw(2026), {**prior, **changed}, current, future]
         statements, _ = bot.normalize_statements(rows, "99990", "9999",
                                                   bot.timestamp("2026-11-25T12:00:00+09:00"), bot.Config())
@@ -212,6 +214,13 @@ def test_latest_interim_matches_elapsed_fiscal_period_and_cutoff():
         else:
             assert result["interim_op_income_yoy_pct"] == pytest.approx((6323 / 3635 - 1) * 100)
             assert result["interim_comparison_status"] == "comparable"
+    # MatChgSub is preserved as an audit warning rather than blocking interim growth calculation
+    rows = [annual_raw(2026), {**prior, "MatChgSub": "true"}, current, future]
+    statements, _ = bot.normalize_statements(rows, "99990", "9999",
+                                              bot.timestamp("2026-11-25T12:00:00+09:00"), bot.Config())
+    result = bot.interim_operating_growth(statements, bot.annual_history(statements)[0])
+    assert result["interim_op_income_yoy_pct"] == pytest.approx((6323 / 3635 - 1) * 100)
+    assert result["interim_consolidation_scope_flags"] == ["MatChgSub"]
 
 
 def recommendation_input(**changes):

@@ -50,9 +50,9 @@ import jq_universe_report
 import jq_screening_workflow
 import jq_screening_ui
 
-LOGIC_VERSION = 'JQ-STD-CORRECTED-1.1-rc2'
+LOGIC_VERSION = 'JQ-STD-CORRECTED-1.2'
 REGISTRATION_LOGIC_VERSION = jq_universe.UNIVERSE_LOGIC_VERSION
-CODE_VERSION = '1.4.0-rc3'
+CODE_VERSION = '1.5.0'
 CACHE_SCHEMA = 'jq-standard-raw-v1'
 JST = dt.timezone(dt.timedelta(hours=9))
 BASE_URL = 'https://api.jquants.com/v2'
@@ -525,11 +525,13 @@ def price_frame(rows: list[dict], api_code: str, sessions: pd.DatetimeIndex,
     # all earlier rows; later complete price windows can still be evaluated.
     price_factor = np.full(len(df),np.nan)
     volume_factor = np.full(len(df),np.nan)
+    adj_vals = df['AdjFactor'].to_numpy()
+    exrt_vals = df['ExRT'].to_numpy()
     cp, cv = 1.0, 1.0
     for i in range(len(df)-1,-1,-1):
         price_factor[i], volume_factor[i] = cp, cv
-        f = number(df['AdjFactor'].iloc[i])
-        typ = str(df['ExRT'].iloc[i]).strip()
+        f = number(adj_vals[i])
+        typ = str(exrt_vals[i]).strip()
         if f is None:
             cp, cv = float('nan'),float('nan')
         else:
@@ -559,8 +561,8 @@ def share_factor(df: pd.DataFrame, basis_date: Any, asof: dt.date) -> tuple[Opti
     if z['AdjFactor'].isna().any():
         return None,'corporate_action_history_gap'
     factor = 1.0
-    for _,r in z.iterrows():
-        f, typ = number(r['AdjFactor']),str(r['ExRT']).strip()
+    for raw_f, raw_t in zip(z['AdjFactor'].to_numpy(), z['ExRT'].to_numpy()):
+        f, typ = number(raw_f), str(raw_t).strip()
         if typ == '3':
             return None,'rights_issue_shares_unresolved'
         if f is not None and f != 1.0:
@@ -612,8 +614,37 @@ def technicals(frame: pd.DataFrame, asof: dt.date, cfg: Config) -> dict:
               'adjustment_basis':str(asof), 'adjustment_method':'raw_and_event_factors',
               'adjusted_close':number(s.iloc[-1]) if len(s) else None,
               'price_window_missing':int(s.tail(cfg.MIN_PRICE_SESSIONS).isna().sum())}
-    for n in (25,75,200):
+    for n in (25,50,75,200):
         result[f'ma_{n}'] = float(s.iloc[-n:].mean()) if complete_window(s,n) else None
+    result['distance_from_ma50'] = (float(s.iloc[-1]) / result['ma_50'] - 1.0) if (
+        result.get('ma_50') and result['ma_50'] > 0 and number(s.iloc[-1]) is not None) else None
+    # Reference alignment diagnostics for external SMA50/SMA200 2-day rules (never an external bot state claim)
+    result['sma50_200_long_2d'] = None
+    result['sma50_exit_2d'] = None
+    if complete_window(s, 201):
+        ma50_s = s.rolling(50, min_periods=50).mean()
+        ma200_s = s.rolling(200, min_periods=200).mean()
+        if all(np.isfinite(x) for x in (s.iloc[-1], s.iloc[-2], ma50_s.iloc[-1], ma50_s.iloc[-2], ma200_s.iloc[-1], ma200_s.iloc[-2])):
+            result['sma50_200_long_2d'] = bool(
+                s.iloc[-1] > ma50_s.iloc[-1] and s.iloc[-2] > ma50_s.iloc[-2]
+                and s.iloc[-1] > ma200_s.iloc[-1] and s.iloc[-2] > ma200_s.iloc[-2])
+            result['sma50_exit_2d'] = bool(
+                s.iloc[-1] < ma50_s.iloc[-1] and s.iloc[-2] < ma50_s.iloc[-2])
+    elif complete_window(s, 51):
+        ma50_s = s.rolling(50, min_periods=50).mean()
+        if all(np.isfinite(x) for x in (s.iloc[-1], s.iloc[-2], ma50_s.iloc[-1], ma50_s.iloc[-2])):
+            result['sma50_exit_2d'] = bool(
+                s.iloc[-1] < ma50_s.iloc[-1] and s.iloc[-2] < ma50_s.iloc[-2])
+    # Daily ATR(14) for intraday-stop compatibility diagnostics
+    result['atr_14'] = None
+    result['atr_14_pct'] = None
+    if len(d) >= 15 and d[['AH','AL','AC']].iloc[-15:].notna().all().all():
+        h15, l15, c15 = d['AH'].iloc[-15:], d['AL'].iloc[-15:], d['AC'].iloc[-15:]
+        tr14 = pd.concat([h15 - l15, (h15 - c15.shift()).abs(), (l15 - c15.shift()).abs()], axis=1).max(axis=1).iloc[1:]
+        atr14 = number(tr14.mean())
+        if atr14 is not None and number(s.iloc[-1]) and float(s.iloc[-1]) > 0:
+            result['atr_14'] = atr14
+            result['atr_14_pct'] = atr14 / float(s.iloc[-1])
     for n in (21,63,126,252):
         result[f'return_{n}d'] = growth(s.iloc[-1],s.iloc[-1-n]) if complete_window(s,n+1) else None
     for name,long,short in [('momentum_6m_1m',126,21),('momentum_6m_3m',126,63),
@@ -885,6 +916,12 @@ def annual_history(statements: list[dict]) -> list[dict]:
     return history[:5]
 
 
+def consolidation_scope_flags(history: list[dict], n: Optional[int] = None) -> list[str]:
+    """Collect subsidiary/consolidation-scope change flags as audit warnings, not hard blockers."""
+    subset = history if n is None else history[:n]
+    return sorted({k for x in subset for k in x.get('comparability_flags', []) if k in ('SigChgInC', 'MatChgSub')})
+
+
 def consecutive(history: list[dict], n: int) -> bool:
     if len(history)<n:
         return False
@@ -894,9 +931,9 @@ def consecutive(history: list[dict], n: int) -> bool:
     if len({x.get('scope') for x in h})!=1 or h[0].get('scope') not in {'consolidated','nonconsolidated'}:
         return False
     # Accounting-standard/scope changes cannot be silently treated as comparable.
+    # SigChgInC/MatChgSub (routine M&A/subsidiary changes in large/growth firms)
+    # are tracked separately as audit warnings rather than hard comparability failures.
     if len({str(x.get('doc_type','')).split('_')[-1] for x in h})!=1:
-        return False
-    if any(any(k in x.get('comparability_flags',[]) for k in ('SigChgInC','MatChgSub')) for x in h):
         return False
     return all(date(a['period_start'])==date(b['period_end'])+dt.timedelta(days=1) for a,b in zip(h,h[1:]))
 
@@ -939,12 +976,13 @@ def interim_operating_growth(statements: list[dict], annual: dict) -> dict:
         return result
     previous = merge_actual_period(prior)
     comparison = (annual, current, previous)
-    if (any(set(s['comparability_flags']) & {'SigChgInC', 'MatChgSub'} for s in comparison)
-            or len({s['doc_type'].split('_')[-1] for s in comparison}) != 1
+    scope_flags = sorted({k for s in comparison for k in s['comparability_flags'] if k in ('SigChgInC', 'MatChgSub')})
+    if (len({s['doc_type'].split('_')[-1] for s in comparison}) != 1
             or not current['currency'] or len({s['currency'] for s in comparison}) != 1):
         return result
     change = growth(current['operating_income'], previous['operating_income'], 100)
     result.update(interim_op_income_yoy_pct=change,
+                  interim_consolidation_scope_flags=scope_flags,
                   interim_comparison_status='comparable' if change is not None else 'profit_or_positive_baseline_unavailable')
     return result
 
@@ -980,7 +1018,18 @@ def adjust_financial_shares(history: list[dict], frame: pd.DataFrame, asof: dt.d
         s['share_adjustment_factor']=f
         s['share_basis_status']=why
         sh=number(s.get('shares_outstanding'))
+        tr=number(s.get('treasury_shares'))
         s['shares_adjusted']=sh*f if sh is not None and f is not None and sh>0 else None
+        if sh is not None and f is not None and sh>0:
+            if tr is not None and 0 <= tr < sh:
+                s['net_shares_adjusted']=(sh-tr)*f
+                s['net_shares_basis']='treasury_excluded'
+            else:
+                s['net_shares_adjusted']=sh*f
+                s['net_shares_basis']='issued_shares_fallback'
+        else:
+            s['net_shares_adjusted']=None
+            s['net_shares_basis']='unavailable'
         # DPS is NOT assumed to have the same basis as closing shares. Only use
         # explicit per-period attestation, or an event-free full fiscal interval.
         key=str(s.get('period_end'))
@@ -1003,14 +1052,20 @@ def summary_quality(history: list[dict]) -> dict:
     comp=consecutive(history,2)
     def greater(a,b):
         return None if a is None or b is None else bool(a>b)
+    def non_increasing(a,b):
+        return None if a is None or b is None else bool(a<=b*(1+1e-9))
     np0,cf=number(c.get('net_income')),number(c.get('operating_cash_flow'))
+    cur_net_sh = number(c.get('net_shares_adjusted')) if c.get('net_shares_adjusted') is not None else number(c.get('shares_adjusted'))
+    prev_net_sh = number(p.get('net_shares_adjusted')) if p.get('net_shares_adjusted') is not None else number(p.get('shares_adjusted'))
+    strict_decrease = greater(prev_net_sh, cur_net_sh) if comp else None
     q={
         'Q1':None if np0 is None else np0>0,
         'Q2':None if cf is None else cf>0,
         'Q3':greater(cf,np0),
         'Q4':greater(div(np0,c.get('total_assets')),div(p.get('net_income'),p.get('total_assets'))) if comp else None,
         'Q5':greater(div(cf,c.get('revenue')),div(p.get('operating_cash_flow'),p.get('revenue'))) if comp else None,
-        'Q6':greater(number(p.get('shares_adjusted')),number(c.get('shares_adjusted'))) if comp else None,
+        # Q6 aligns with Piotroski EQ_OFFER (no net dilution after treasury shares)
+        'Q6':non_increasing(cur_net_sh, prev_net_sh) if comp else None,
         'Q7':None,
     }
     # Lower liabilities/assets = higher net_assets/assets.
@@ -1018,7 +1073,9 @@ def summary_quality(history: list[dict]) -> dict:
     k=sum(v is True for v in q.values());n=sum(v is not None for v in q.values())
     return {**q,'summary_quality_score':k,'summary_quality_available':n,'summary_quality_coverage':n/7.,
             'quality_normalized_9':9.*k/n if n else None,'quality_model':'summary_quality_7',
-            'quality_missing_items':[key for key,v in q.items() if v is None]}
+            'quality_missing_items':[key for key,v in q.items() if v is None],
+            'share_count_strictly_decreased':strict_decrease,
+            'q6_basis':'net_shares_non_increasing_treasury_excluded'}
 
 
 def guidance_row(statement: dict, base: dict) -> Optional[dict]:
@@ -1031,55 +1088,77 @@ def guidance_row(statement: dict, base: dict) -> Optional[dict]:
         if statement['period_end'] != base['period_end']:
             return None
         start, end = date(raw.get('NxtFYSt')), date(raw.get('NxtFYEn'))
-        profit_keys, eps_key = ('NxFNp', 'NxFNP'), 'NxFEPS'
+        sales_keys, op_keys, profit_keys, eps_key, div_keys = ('NxFSales',), ('NxFOP',), ('NxFNp', 'NxFNP'), 'NxFEPS', ('NxFDivAnn',)
     else:
         start, end = statement['fy_start'], statement['fy_end']
         if end is not None and end <= base['period_end']:
             return None
-        profit_keys, eps_key = ('FNP',), 'FEPS'
+        sales_keys, op_keys, profit_keys, eps_key, div_keys = ('FSales',), ('FOP',), ('FNP',), 'FEPS', ('FDivAnn',)
 
     withdrawn = boolean(raw.get('ForecastWithdrawn')) is True
     if revision:
         # Scope-free revision notices have separate annual forecast columns.
-        # A numeric update confined to the other scope does not change this one.
+        # A numeric update confined to the other scope, or to 2Q-interim/dividend
+        # columns only (leaving full-year earnings columns blank), does not
+        # withdraw or invalidate the full-year earnings forecast.
         main = ('FSales', 'FOP', 'FOdP', 'FNP', 'FEPS')
         standalone = ('FNCSales', 'FNCOP', 'FNCOdP', 'FNCNP', 'FNCEPS')
+        interim_or_div = (
+            'FSales2Q', 'FOP2Q', 'FOdP2Q', 'FNP2Q', 'FEPS2Q',
+            'FNCSales2Q', 'FNCOP2Q', 'FNCOdP2Q', 'FNCNP2Q', 'FNCEPS2Q',
+            'FDiv1Q', 'FDiv2Q', 'FDiv3Q', 'FDivFY', 'FDivAnn',
+        )
         own, other = (main, standalone) if base['scope'] == 'consolidated' else (standalone, main)
-        if (not withdrawn and statement['scope'] == 'unknown'
-                and all(number(raw.get(k)) is None for k in own)
-                and any(number(raw.get(k)) is not None for k in other)):
-            return None
-        profit_keys, eps_key = (own[-2],), own[-1]
+        own_all_blank = all(number(raw.get(k)) is None for k in own)
+        if not withdrawn and own_all_blank:
+            if statement['scope'] == 'unknown' and any(number(raw.get(k)) is not None for k in other):
+                return None
+            if any(number(raw.get(k)) is not None for k in interim_or_div):
+                return None
+        sales_keys, op_keys, profit_keys, eps_key = (own[0],), (own[1],), (own[-2],), own[-1]
     elif not any(key in raw for key in (*profit_keys, eps_key)) and not withdrawn:
         return None
     profit = next((number(raw[key]) for key in profit_keys if number(raw.get(key)) is not None), None)
-    return {'period': (start, end), 'profit': profit, 'eps': number(raw.get(eps_key)),
-            'revision': revision, 'withdrawn': withdrawn, 'disc_no': statement['disc_no'],
+    sales = next((number(raw[key]) for key in sales_keys if number(raw.get(key)) is not None), None)
+    op = next((number(raw[key]) for key in op_keys if number(raw.get(key)) is not None), None)
+    fdiv = next((number(raw[key]) for key in div_keys if number(raw.get(key)) is not None), None)
+    return {'period': (start, end), 'profit': profit, 'sales': sales, 'op': op, 'fdiv': fdiv,
+            'eps': number(raw.get(eps_key)), 'revision': revision, 'withdrawn': withdrawn,
+            'disc_no': statement['disc_no'],
             'source': 'fy_next_guidance' if annual else 'quarter_or_revision_guidance'}
 
 
-def guidance_publication(rows: list[dict]) -> tuple[str, Optional[float], Optional[float]]:
+def guidance_publication(rows: list[dict]) -> tuple[str, Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
     """Resolve same-scope documents for one target FY at one disclosure instant."""
     profits = {r['profit'] for r in rows if r['profit'] is not None and not r['withdrawn']}
+    sales_values = {r['sales'] for r in rows if r.get('sales') is not None and not r['withdrawn']}
+    op_values = {r['op'] for r in rows if r.get('op') is not None and not r['withdrawn']}
+    fdiv_values = {r['fdiv'] for r in rows if r.get('fdiv') is not None and not r['withdrawn']}
     eps_values = {r['eps'] for r in rows if r['eps'] is not None and not r['withdrawn']}
     if any(r['withdrawn'] for r in rows):
-        return ('ambiguous' if profits or eps_values else 'withdrawn'), None, None
+        return ('ambiguous' if profits or eps_values else 'withdrawn'), None, None, None, None, None
     if len(profits) > 1 or len(eps_values) > 1:
-        return 'ambiguous', None, None
+        return 'ambiguous', None, None, None, None, None
     eps = next(iter(eps_values), None)
+    sales = next(iter(sales_values), None) if len(sales_values) == 1 else None
+    op = next(iter(op_values), None) if len(op_values) == 1 else None
+    fdiv = next(iter(fdiv_values), None) if len(fdiv_values) == 1 else None
     if any(r['revision'] and r['profit'] is None for r in rows):
-        return 'ambiguous', None, eps
+        return 'ambiguous', None, eps, sales, op, fdiv
     if not profits:
-        return 'missing', None, eps
-    return 'valid', profits.pop(), eps
+        return 'missing', None, eps, sales, op, fdiv
+    return 'valid', profits.pop(), eps, sales, op, fdiv
 
 
 def guidance(statements: list[dict], history: list[dict]) -> dict:
-    result = {'forecast_net_income': None, 'forecast_eps': None, 'forward_np_change': None,
-              'forecast_revision_rate': None, 'guidance_status': 'missing', 'forward_guidance_warning': None,
+    result = {'forecast_net_income': None, 'forecast_eps': None, 'forecast_sales': None,
+              'forecast_operating_income': None, 'forecast_dividend_per_share': None,
+              'forward_np_change': None, 'forward_sales_change': None, 'forward_op_change': None,
+              'forecast_revision_rate': None, 'forecast_op_revision_rate': None,
+              'guidance_status': 'missing', 'forward_guidance_warning': None,
               'guidance_target': None, 'forward_guidance_disclosed': None, 'forward_guidance_source': None,
               'guidance_disclosure_numbers': [], 'previous_guidance_disclosed': None,
-              'previous_forecast_net_income': None}
+              'previous_forecast_net_income': None, 'previous_forecast_operating_income': None}
     if not history:
         return result
     base = history[0]
@@ -1111,18 +1190,34 @@ def guidance(statements: list[dict], history: list[dict]) -> dict:
     if not times:
         return result
     latest = publications[times[0]]
-    status, profit, eps = guidance_publication(latest)
+    status, profit, eps, sales, op, fdiv = guidance_publication(latest)
     result.update(guidance_target=target[1].isoformat(), forward_guidance_disclosed=times[0].isoformat(),
                   forward_guidance_source=sorted({r['source'] for r in latest})[0],
                   guidance_disclosure_numbers=sorted({r['disc_no'] for r in latest}),
                   guidance_status=status, forecast_net_income=profit, forecast_eps=eps,
-                  forward_np_change=growth(profit, base.get('net_income')))
-    if status == 'valid' and len(times) > 1 and (invalid_at is None or invalid_at <= times[1]):
-        previous_status, previous_profit, _ = guidance_publication(publications[times[1]])
-        result['previous_guidance_disclosed'] = times[1].isoformat()
-        if previous_status == 'valid':
-            result.update(previous_forecast_net_income=previous_profit,
-                          forecast_revision_rate=growth(profit, previous_profit))
+                  forecast_sales=sales, forecast_operating_income=op, forecast_dividend_per_share=fdiv,
+                  forward_np_change=growth(profit, base.get('net_income')),
+                  forward_sales_change=growth(sales, base.get('revenue')),
+                  forward_op_change=growth(op, base.get('operating_income')))
+    if status == 'valid' and len(times) > 1:
+        # Walk backwards across earlier instants for the same target FY.
+        # Skip statements that merely omitted a forecast (status == 'missing'),
+        # but stop immediately on withdrawal, ambiguity, or an intervening invalid period.
+        for prev_time in times[1:]:
+            if invalid_at is not None and invalid_at > prev_time:
+                break
+            previous_status, previous_profit, _, _, previous_op, _ = guidance_publication(publications[prev_time])
+            if previous_status == 'missing':
+                if result['previous_guidance_disclosed'] is None:
+                    result['previous_guidance_disclosed'] = prev_time.isoformat()
+                continue
+            result['previous_guidance_disclosed'] = prev_time.isoformat()
+            if previous_status == 'valid':
+                result.update(previous_forecast_net_income=previous_profit,
+                              forecast_revision_rate=growth(profit, previous_profit),
+                              previous_forecast_operating_income=previous_op,
+                              forecast_op_revision_rate=growth(op, previous_op))
+            break
     return result
 
 
@@ -1132,7 +1227,9 @@ def valuation(mcap: Any, history: list[dict], guide: dict, currency_ok: bool=Tru
     m=number(mcap) if currency_ok else None
     actual=div(m,ni);forward=div(m,fni)
     cons=div(m,min(ni,fni)) if ni is not None and fni is not None else actual
-    epc=div(ni,c.get('shares_adjusted'));epp=div(p.get('net_income'),p.get('shares_adjusted'))
+    sh_c = c.get('net_shares_adjusted') if c.get('net_shares_adjusted') is not None else c.get('shares_adjusted')
+    sh_p = p.get('net_shares_adjusted') if p.get('net_shares_adjusted') is not None else p.get('shares_adjusted')
+    epc=div(ni,sh_c);epp=div(p.get('net_income'),sh_p)
     eg=growth(epc,epp,100.) if consecutive(history,2) else None
     return {'ps':div(m,c.get('revenue')),'per_actual':actual,'per_forward':forward,
             'per_conservative':cons,'per':cons,'per_basis':'market_cap_over_np',
@@ -1148,9 +1245,15 @@ def earnings_quality(history: list[dict], market_cap: Optional[float]=None) -> d
     c=history[0] if history else {}
     a=div((c['net_income']-c['operating_cash_flow']) if c.get('net_income') is not None and c.get('operating_cash_flow') is not None else None,c.get('total_assets'))
     bridge=div(c.get('net_income'),c.get('ordinary_income'),positive=False)
-    warnings=[];diag=[]
+    cfo = number(c.get('operating_cash_flow'))
+    cash_backed = cfo is not None and cfo > 0 and (a is None or a <= .12)
+    warnings=[];cautions=[];diag=[]
     if a is not None and a>.12: warnings.append('high_accrual')
-    if bridge is not None and (bridge<.45 or bridge>.90): warnings.append('np_ordinary_bridge_outlier')
+    if bridge is not None:
+        if bridge < .25 or bridge > 1.25 or (bridge > .90 and not cash_backed):
+            warnings.append('np_ordinary_bridge_outlier')
+        elif bridge < .45 or bridge > .90:
+            cautions.append('np_ordinary_bridge_mild_outlier')
     z=None;normalized_np=normalized_eps=normalized_per=gap=None
     if consecutive(history,3):
         margins=[div(x.get('operating_income'),x.get('revenue')) for x in history]
@@ -1165,9 +1268,10 @@ def earnings_quality(history: list[dict], market_cap: Optional[float]=None) -> d
                 if c.get('net_income') is not None and c['net_income']>0:
                     gap=max(0.,1-normalized_np/c['net_income'])
                     if gap>=.35:diag.append('normalized_eps_gap_diagnostic')
-    status='watch' if warnings else 'ok' if a is not None or bridge is not None else 'unknown'
+    status='watch' if warnings else 'caution' if cautions else 'ok' if a is not None or bridge is not None else 'unknown'
     return {'accrual_ratio':a,'np_to_ordinary':bridge,'op_margin_z':z,
             'earnings_quality_flag':status,'earnings_quality_warnings':warnings,
+            'earnings_quality_cautions':cautions,
             'earnings_quality_diagnostics':diag,'normalized_eps':normalized_eps,'normalized_per':normalized_per,
             'earnings_quality_gap':gap,'normalized_np_operating_margin_proxy':normalized_np,
             'normalized_proxy_assumption':'past_median_operating_margin_x_0.70_diagnostic_only'}
@@ -2004,6 +2108,21 @@ def fix_benchmarks(records: list[dict], cfg: Config, universe_id: str) -> dict:
             series=pd.Series([r[source] for r in eligible],dtype=float)
             pct=series.rank(method='average',pct=True,ascending=high)
             for row,score in zip(eligible,pct):row[target]=float(score)
+    # Cross-sectional universe percentiles (non-financial valid benchmark population)
+    for source,target,high in [
+        ('earnings_yield_forward','ey_forward_pct',True),
+        ('pbr','pbr_pct',False),
+        ('fcf_yield','fcf_yield_pct',True),
+        ('forward_op_yield','fwd_op_yield_pct',True),
+        ('vol_annual_20d','vol_annual_20d_pct',False),
+    ]:
+        for r in records:r[target]=None
+        eligible=[r for r in records if r.get('benchmark_input_valid') and r.get('model_scope')!='financial'
+                  and number(r.get(source)) is not None]
+        if len(eligible)>=cfg.MIN_SECTOR_VALID_SAMPLES:
+            series=pd.Series([float(r[source]) for r in eligible],dtype=float)
+            pct=series.rank(method='average',pct=True,ascending=high)
+            for row,score in zip(eligible,pct):row[target]=float(score)
     return stats
 
 # ---- Immutable, checksummed cache and bounded API client ---------------------
@@ -2113,15 +2232,23 @@ class Store:
             if json.loads(schema.read_text('utf-8')).get('schema')!=CACHE_SCHEMA:
                 raise DataError('cache_schema_mismatch')
         else:atomic_json(schema,{'schema':CACHE_SCHEMA})
+    def _object_paths(self, ref: str) -> tuple[Path, Path]:
+        # Sharded layout prevents NTFS directory degradation while staying 100%
+        # backward-compatible with legacy flat objects/<hash>.json.gz files.
+        return (self.root/'objects'/ref[:2]/(ref+'.json.gz'),
+                self.root/'objects'/(ref+'.json.gz'))
     def put(self, obj: Any) -> str:
         self.ensure();payload=encoded(obj);h=hashlib.sha256(payload).hexdigest()
-        path=self.root/'objects'/(h+'.json.gz')
-        if not path.exists():atomic_bytes(path,gzip.compress(payload,mtime=0))
+        sharded, legacy = self._object_paths(h)
+        if not sharded.exists() and not legacy.exists():
+            atomic_bytes(sharded,gzip.compress(payload,mtime=0))
         return h
     def get(self, ref: str) -> Any:
         if not isinstance(ref,str) or not re.fullmatch(r'[0-9a-f]{64}',ref):
             raise DataError('invalid_cache_reference')
-        try:payload=gzip.decompress((self.root/'objects'/(ref+'.json.gz')).read_bytes())
+        sharded, legacy = self._object_paths(ref)
+        path = sharded if sharded.exists() else legacy
+        try:payload=gzip.decompress(path.read_bytes())
         except (OSError,EOFError) as e:raise DataError('missing_or_corrupt_cache:'+ref[:12]) from e
         if hashlib.sha256(payload).hexdigest()!=ref:raise DataError('cache_hash_mismatch')
         return json.loads(payload)
@@ -2144,6 +2271,85 @@ class Store:
         if promote:
             if snap.get('status')=='incomplete':raise DataError('cannot_promote_incomplete')
             atomic_json(self.root/'latest_snapshot.json',{'snapshot_id':name})
+
+
+def _collect_hex_refs(obj: Any, out: set[str]) -> None:
+    if isinstance(obj, str):
+        if len(obj) == 64 and re.fullmatch(r'[0-9a-f]{64}', obj):
+            out.add(obj)
+    elif isinstance(obj, dict):
+        for v in obj.values():
+            _collect_hex_refs(v, out)
+    elif isinstance(obj, (list, tuple)):
+        for v in obj:
+            _collect_hex_refs(v, out)
+
+
+def gc_unreferenced_objects(store: Store, *, dry_run: bool = True) -> dict:
+    """Safely find (and optionally delete) objects unreachable from any snapshot or resume journal."""
+    referenced: set[str] = set()
+    for folder in (store.root / 'snapshots', store.root / 'margin_snapshots'):
+        if folder.is_dir():
+            for p in folder.glob('*.json'):
+                try:
+                    _collect_hex_refs(json.loads(p.read_text('utf-8')), referenced)
+                except (OSError, ValueError, json.JSONDecodeError):
+                    raise DataError('gc_aborted_unreadable_snapshot:' + p.name)
+    for name in ('collection_resume.json', 'margin_collection_resume.json',
+                 'screening_workflow_resume.json', 'screening_margin_resume.json'):
+        p = store.root / name
+        if p.is_file():
+            try:
+                _collect_hex_refs(json.loads(p.read_text('utf-8')), referenced)
+            except (OSError, ValueError, json.JSONDecodeError):
+                raise DataError('gc_aborted_unreadable_resume:' + p.name)
+    # Traverse parent_ref / update_raw_refs inside reachable objects so provenance stays intact.
+    frontier = list(referenced)
+    visited = set(referenced)
+    while frontier:
+        ref = frontier.pop()
+        sharded, legacy = store._object_paths(ref)
+        path = sharded if sharded.exists() else legacy
+        if not path.is_file():
+            continue
+        try:
+            blob = json.loads(gzip.decompress(path.read_bytes()))
+        except (OSError, EOFError, ValueError):
+            continue
+        extra: set[str] = set()
+        if isinstance(blob, dict):
+            for key in ('parent_ref', 'update_raw_refs'):
+                if key in blob:
+                    _collect_hex_refs(blob[key], extra)
+        for new_ref in extra - visited:
+            visited.add(new_ref)
+            referenced.add(new_ref)
+            frontier.append(new_ref)
+    obj_root = store.root / 'objects'
+    total_files = 0
+    unreferenced_files = 0
+    reclaimed_bytes = 0
+    deleted = 0
+    if obj_root.is_dir():
+        for path in obj_root.rglob('*.json.gz'):
+            if not path.is_file():
+                continue
+            total_files += 1
+            ref = path.name[:-len('.json.gz')]
+            if ref not in referenced:
+                unreferenced_files += 1
+                try:
+                    reclaimed_bytes += path.stat().st_size
+                except OSError:
+                    pass
+                if not dry_run:
+                    path.unlink(missing_ok=True)
+                    deleted += 1
+    return {
+        'dry_run': dry_run, 'total_objects': total_files, 'referenced_objects': len(referenced),
+        'unreferenced_objects': unreferenced_files, 'deleted_objects': deleted,
+        'reclaimed_bytes': reclaimed_bytes,
+    }
 
 
 def _collection_failure_path(store: Store) -> Path:
@@ -2401,7 +2607,7 @@ def collect_globals(client: Client, asof: Optional[dt.date]=None) -> tuple[dict,
     now=now_jst()
     start=add_months(now.date(),-12*client.cfg.ADJUSTMENT_HISTORY_YEARS)-dt.timedelta(days=10)
     LOG.info('[準備 1/3] 取引カレンダーを取得しています')
-    calendar_blob=client.fetch('markets/calendar',{'from':start.isoformat(),'to':(now.date()+dt.timedelta(days=45)).isoformat()})
+    calendar_blob=client.fetch('markets/calendar',{'from':start.isoformat(),'to':(now.date()+dt.timedelta(days=150)).isoformat()})
     if not calendar_blob['rows']:raise CollectionError('calendar_empty')
     sessions=trading_sessions(calendar_blob['rows'])
     LOG.info('[準備 2/3] TOPIX日足・分析基準日を確認しています')
@@ -2725,6 +2931,7 @@ def merge_daily_rows(old: list[dict], new: list[dict], kind: str) -> list[dict]:
     elif kind=='summary':
         key=lambda r:(str(r.get('Code')),str(r.get('DiscNo')) if r.get('DiscNo') else digest(r))
     elif kind=='earnings':key=lambda r:(str(r.get('Code')),str(r.get('PubDate')),str(r.get('FQName')),str(r.get('FYE')))
+    elif kind=='short':key=lambda r:(str(r.get('Code')),str(r.get('DiscDate')),str(r.get('CalcDate')),str(r.get('SSName')),str(r.get('FundName')))
     else:key=lambda r:digest(r)
     merged={key(r):r for r in old}
     for row in new:
@@ -2789,10 +2996,19 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
         data={c:{k:bundle_rows(store,item.get(k)) for k in ('prices','summary','earnings')} for c,item in symbols.items()}
         for c,item in symbols.items():
             data[c]['earnings']=observed_earnings_rows(store.get(item['earnings'])) if item.get('earnings') else []
+            if item.get('short'):
+                try:
+                    sb=store.get(item['short'])
+                    data[c]['short']=list(sb.get('rows',[])) if isinstance(sb,dict) and sb.get('status')=='complete' else []
+                except (DataError,OSError,ValueError):
+                    data[c]['short']=[]
+            else:
+                data[c]['short']=[]
         sessions=trading_sessions(bundle_rows(store,snap['globals']['calendar']))
         if t < fallback and symbols:raise CollectionError('update_price_date_would_move_backwards')
         d=start;raw_update_refs=[]
         fresh_closes={}
+        short_updated_any=False
         if progress is not None:
             progress.update(phase='価格・財務の日付更新', total=(end-start).days+1, completed=0, code=None)
         while d<=end:
@@ -2810,6 +3026,22 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
                         data[c][kind]=merge_daily_rows(data[c][kind],[raw],kind)
                         if kind=='prices' and d==t and date(raw.get('Date'))==t:
                             fresh_closes[c]=number(raw.get('C'))
+            # Optional daily refresh of institutional short-sale reports so cached
+            # short observations never stagnate after initial collection.
+            if d<=t and pd.Timestamp(d) in sessions:
+                try:
+                    sblob=client.fetch('markets/short-sale-report',{'disc_date':str(d)})
+                    if sblob.get('status')=='complete':
+                        short_updated_any=True
+                        raw_update_refs.append(store.put(sblob))
+                        for raw in sblob['rows']:
+                            c=allowed.get(str(raw.get('Code') or ''))
+                            if c in data:
+                                data[c]['short']=merge_daily_rows(data[c]['short'],[raw],'short')
+                except (AuthError, CollectionError, KeyError, AssertionError) as exc:
+                    if isinstance(exc, AuthError) and '401' in str(exc):
+                        raise
+                    LOG.debug('[空売り報告更新スキップ] %s: %s', d, exc)
             LOG.info('日付更新 %s',d)
             if progress is not None:progress.update(completed=(d-start).days+1)
             d+=dt.timedelta(days=1)
@@ -2819,9 +3051,14 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
             # Retain null rows as observed, but discard a cached row omitted this time.
             if c not in fresh_closes:
                 content['prices']=[row for row in content['prices'] if date(row.get('Date'))!=t]
-            for kind,rows in content.items():
+            for kind in ('prices','summary','earnings'):
+                rows=content[kind]
                 snap['symbols'][c][kind]=store.put({'status':'complete','rows':rows,'collected_at':observed,
                     'provenance':'prior_full_history_plus_complete_date_updates','parent_ref':symbols[c].get(kind),
+                    'update_raw_refs':raw_update_refs})
+            if short_updated_any:
+                snap['symbols'][c]['short']=store.put({'status':'complete','rows':content['short'],'collected_at':observed,
+                    'provenance':'prior_short_history_plus_complete_date_updates','parent_ref':symbols[c].get('short'),
                     'update_raw_refs':raw_update_refs})
             snap['symbols'][c].update(checked_price_date=str(t),collected_at=observed,
                                      financial_checked_through=observed,earnings_checked_through=observed)
@@ -2906,6 +3143,12 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
         if current.get('currency')!='JPY':r['financial_issues'].append('currency_unknown_or_not_jpy')
         if any(x.get('currency')!=current.get('currency') for x in hist[:3]):r['financial_issues'].append('currency_not_comparable')
     r['annual_comparable']=consecutive(hist,3) if len(hist)>=3 else None
+    scope_flags_3 = consolidation_scope_flags(hist, 3)
+    scope_flags_4 = consolidation_scope_flags(hist, 4)
+    r['consolidation_scope_flags'] = scope_flags_4
+    r['consolidation_scope_changed'] = bool(scope_flags_3)
+    r['total_assets_yoy_pct'] = growth(current.get('total_assets'), hist[1].get('total_assets'), 100) if consecutive(hist, 2) else None
+    r['ma_asset_expansion_watch'] = bool(r['consolidation_scope_changed'] and r['total_assets_yoy_pct'] is not None and r['total_assets_yoy_pct'] >= 40.0)
     r['annual_disclosure_age_days']=(cutoff.date()-current['disclosed_at'].date()).days if current.get('disclosed_at') else None
     r['annual_period_age_days']=(asof-current['period_end']).days if current.get('period_end') else None
     r['annual_stale']=bool((r['annual_disclosure_age_days'] is not None and r['annual_disclosure_age_days']>cfg.MAX_ANNUAL_DISCLOSURE_AGE_DAYS)
@@ -2934,6 +3177,11 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
         if valuation_cap is not None and valuation_cap>0 and date(value.get('Date'))==asof:
             r['market_cap']=valuation_cap*1_000_000.
             r['market_cap_source']='jquants_valuation_treasury_excluded'
+            r['valuation_pbr']=number(value.get('PBR'))
+            r['valuation_roe']=number(value.get('ROE'))
+            r['valuation_fwd_roe']=number(value.get('FwdROE'))
+            r['valuation_fwd_per']=number(value.get('FwdPER'))
+            r['valuation_per']=number(value.get('PER'))
         else:r['common_issues'].append('valuation_market_cap_missing_or_invalid')
     elif mcap is not None and mcap>0:
         r['market_cap']=mcap*1_000_000.;r['market_cap_source']='jquants_daily'
@@ -2952,6 +3200,26 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
     r.update(interim_operating_growth(statements, current))
     r.update(guidance(statements,hist))
     r.update(valuation(r['market_cap'],hist,r,current.get('currency')=='JPY'))
+    # Extended valuation & cash-flow yield indicators (zero additional API calls)
+    mcap_ok = r.get('market_cap') if current.get('currency') == 'JPY' else None
+    if r.get('valuation_pbr') is not None and r['valuation_pbr'] > 0:
+        r['pbr'] = r['valuation_pbr']; r['pbr_source'] = 'jquants_valuation'
+    else:
+        eq_basis = current.get('shareholders_equity') if current.get('shareholders_equity') is not None else current.get('net_assets')
+        r['pbr'] = div(mcap_ok, eq_basis)
+        r['pbr_source'] = 'market_cap_over_equity_proxy' if r['pbr'] is not None else 'unavailable'
+    r['roe'] = r.get('valuation_roe') if r.get('valuation_roe') is not None else div(current.get('net_income'), current.get('shareholders_equity') or current.get('net_assets'))
+    r['fwd_roe'] = r.get('valuation_fwd_roe')
+    cfo_cur, cfi_cur = number(current.get('operating_cash_flow')), number(current.get('investing_cash_flow'))
+    r['free_cash_flow'] = (cfo_cur + cfi_cur) if (cfo_cur is not None and cfi_cur is not None) else None
+    r['fcf_yield'] = div(r['free_cash_flow'], mcap_ok)
+    r['cfo_yield'] = div(cfo_cur, mcap_ok)
+    r['forward_op_yield'] = div(r.get('forecast_operating_income'), mcap_ok)
+    r['earnings_yield_forward'] = div(1.0, r.get('per_forward')) if (r.get('per_forward') is not None and r['per_forward'] > 0) else None
+    cash_cur, ta_cur, eq_cur = number(current.get('cash_and_equivalents')), number(current.get('total_assets')), number(current.get('net_assets'))
+    r['net_cash_proxy'] = (cash_cur - (ta_cur - eq_cur)) if all(x is not None for x in (cash_cur, ta_cur, eq_cur)) else None
+    r['net_cash_to_mcap_proxy'] = div(r['net_cash_proxy'], mcap_ok)
+    r['forward_dividend_yield'] = div(r.get('forecast_dividend_per_share'), r.get('price')) if (r.get('forecast_dividend_per_share') is not None and r['forecast_dividend_per_share'] >= 0) else None
     if r['per'] is None:
         r['per_selected_basis'] = 'unavailable'
     elif r['per_actual'] == r['per_forward']:
@@ -2984,8 +3252,26 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
                               price_rows=raw_price_rows))
     short=store.get(item['short']) if item.get('short') else {}
     visible_shorts=[x for x in short.get('rows',[]) if published_at(x) is not None and published_at(x)<=cutoff]
+    # Aggregate latest observed reportable position per (SSName, FundName) holder
+    latest_by_holder={}
+    for x in visible_shorts:
+        holder=(str(x.get('SSName') or '').strip(), str(x.get('FundName') or '').strip())
+        if not holder[0]:
+            continue
+        k=(str(x.get('CalcDate') or ''), str(x.get('DiscDate') or ''))
+        prev=latest_by_holder.get(holder)
+        if prev is None or k>=prev[0]:
+            latest_by_holder[holder]=(k, x)
+    active_ratios=[]
+    for _, x in latest_by_holder.values():
+        ratio=number(x.get('ShrtPosToSO'))
+        # Positions below the 0.5% reporting threshold are exit notices in JPX disclosures.
+        if ratio is not None and ratio>=0.005:
+            active_ratios.append(ratio)
     r.update(short_report_status=short.get('status','not_collected'),short_report_event_count=len(visible_shorts),
              short_total_balance=None,short_selling_change_rate=None,
+             short_report_observed_ratio_sum=sum(active_ratios) if visible_shorts else None,
+             short_report_active_holders=len(active_ratios) if visible_shorts else 0,
              short_report_last_date=max((x.get('DiscDate','') for x in visible_shorts),default=None))
     r['benchmark_input_valid']=bool(not r['common_issues'] and r['ps'] is not None and r['ps']>0
                                   and r['S33'] in SECTORS and current.get('currency')=='JPY'
@@ -3076,13 +3362,16 @@ def attach_registration(records: list[dict], store: Store, snap: dict, cfg: Conf
         row['registration_logic_version'] = REGISTRATION_LOGIC_VERSION
         row['legacy_logic_version'] = LOGIC_VERSION
         # Flat CSV evidence always comes from the explicit evaluation source.
-        for key in ('margin_long','margin_short','margin_ratio','margin_reference_date','margin_pub_date',
+        for key in ('margin_long','margin_short','margin_short_std','margin_short_neg','margin_general_short_pct',
+                    'margin_ratio','margin_reference_date','margin_pub_date',
                     'margin_available_at','margin_application_age_bd','margin_diagnostic_status',
-                    'margin_long_to_volume_20bd','margin_short_to_volume_20bd',
+                    'margin_long_to_volume_20bd','margin_short_to_volume_20bd','margin_std_short_to_volume_20bd',
                     'margin_long_change_5bd_pct','margin_long_change_20bd_pct',
                     'margin_short_change_5bd_pct','margin_short_change_20bd_pct',
+                    'margin_std_short_change_5bd_pct','margin_std_short_change_20bd_pct',
                     'margin_long_change_5bd_vol','margin_long_change_20bd_vol',
                     'margin_short_change_5bd_vol','margin_short_change_20bd_vol',
+                    'margin_std_short_change_5bd_vol','margin_std_short_change_20bd_vol',
                     'margin_window_start_5bd','margin_window_start_20bd',
                     'margin_price_return_5bd_pct','margin_price_return_20bd_pct'):
             row['registration_'+key] = diagnosis.get(key)
@@ -3211,11 +3500,14 @@ MIN_COLUMNS = [
     'run_id','logic_version','code_version','code','api_code','name','S33','sector','instrument_type',
     'price_asof_date','information_cutoff','collected_at','financial_asof','shares_asof_date',
     'financial_data_mode','currency','currency_source','structural_limitations','data_review_level',
-    'data_review_reasons','price','market_cap','market_cap_source','ps','per_actual','per_forward',
-    'per_conservative','per_basis','eps_proxy_endshares_yoy_pct','np_yoy_pct','forward_np_change',
+    'data_review_reasons','price','market_cap','market_cap_source',    'ps','per_actual','per_forward','per_conservative','per_basis','pbr','roe','fwd_roe',
+    'free_cash_flow','fcf_yield','cfo_yield','forward_op_yield','earnings_yield_forward','forward_dividend_yield',
+    'eps_proxy_endshares_yoy_pct','np_yoy_pct','forward_np_change','forward_op_change','forward_sales_change',
+    'forecast_revision_rate','forecast_op_revision_rate','interim_op_income_yoy_pct',
+    'consolidation_scope_changed','consolidation_scope_flags','total_assets_yoy_pct','ma_asset_expansion_watch',
     'summary_quality_score','summary_quality_available','summary_quality_coverage',
-    'Q1','Q2','Q3','Q4','Q5','Q6','Q7','quality_normalized_9','ma_25','ma_75','ma_200',
-    'distance_from_ma200','rsi','adx','plus_di','minus_di','return_21d','return_63d','return_126d','return_252d',
+    'Q1','Q2','Q3','Q4','Q5','Q6','Q7','quality_normalized_9','ma_25','ma_50','ma_75','ma_200',
+    'distance_from_ma50','distance_from_ma200','atr_14','atr_14_pct','sma50_200_long_2d','sma50_exit_2d','rsi','adx','plus_di','minus_di','return_21d','return_63d','return_126d','return_252d',
     'vol_daily_20d','vol_annual_20d','vol_daily_reference','vol_annual_reference','ma200_state',
     'crossed_above_ma200_recently','above_ma200_extended','below_ma200_basing','below_ma200_downtrend',
     'valuation_lane','core_candidate','candidate_lane','eligible_new_entry',
@@ -3301,7 +3593,6 @@ def write_run(records: list[dict], benchmarks: dict, meta: dict, output: Path,
     cols=MIN_COLUMNS+sorted({k for r in rows for k in r}-set(MIN_COLUMNS))
     groups={
         'screening_offline.csv':rows,
-        f'screening_offline_{run_id}.csv':rows,
         'core_candidates.csv':[r for r in rows if r.get('core_candidate') is True],
         'top_recommended_core.csv':[r for r in rows if r.get('eligible_new_entry') is True][:top],
         'watch_candidates.csv':[r for r in rows if r.get('candidate_lane') in {'watch_fundamental_core','weak_reclaim_watch','extended_above_ma200','earnings_watch','forward_downgrade_watch','financial_quality_watch'}],
@@ -3652,9 +3943,11 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description='J-Quants V2 Standard スクリーナー（全銘柄自動収集・発注なし）')
     p.add_argument('--phase', choices=[
         'collect', 'collect_all', 'update', 'analyze', 'single', 'interactive',
-        'fields-audit', 'cache-audit', 'sector-update', 'status',
+        'fields-audit', 'cache-audit', 'cache-gc', 'sector-update', 'status',
         'margin_refresh', 'margin_analyze', 'screen', 'show-report'
     ], default='interactive', help='引数なしで日本語の対話メニュー')
+    p.add_argument('--apply-gc', action='store_true',
+                   help='cache-gc時に未参照オブジェクトを実際に削除する（未指定時は安全なドライラン）')
     default_config = Path(__file__).resolve().parent / 'config.json'
     p.add_argument('--config', type=Path, default=(default_config if default_config.is_file() else None),
                    help='JSON設定。未指定時はスクリプトと同じ場所の config.json を自動読込')
@@ -3776,6 +4069,12 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
         return 0
     if phase == 'cache-audit':
         print('[監査出力] ' + str(audit_snapshot(store, args.output_dir, args.snapshot_id)), flush=True)
+        return 0
+    if phase == 'cache-gc':
+        dry = not getattr(args, 'apply_gc', False)
+        with ProcessLock(store.root, 'collector'):
+            summary = gc_unreferenced_objects(store, dry_run=dry)
+        print(json.dumps(summary, ensure_ascii=False, indent=2), flush=True)
         return 0
     if phase == 'sector-update':
         print('[セクター出力] ' + str(update_sector_statistics(

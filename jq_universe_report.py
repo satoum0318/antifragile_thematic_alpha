@@ -17,7 +17,7 @@ LABELS = {
     "trend_transition": "上昇への転換局面", "uptrend_continuation": "上昇継続",
     "basing_wait": "底固め・条件待ち", "overheated_wait": "過熱・条件待ち",
     "downtrend_wait": "下降・条件待ち", "pullback_wait": "反落・条件待ち",
-    "quality": "財務品質", "growth": "成長", "valuation": "評価額", "technical": "価格局面", "supply": "信用需給",
+    "quality": "財務品質", "growth": "成長", "valuation": "評価額", "defense": "ディフェンス", "technical": "価格局面", "supply": "信用需給",
     "supply_unassessed": "信用需給は未評価", "price_condition": "価格の条件待ち",
     "momentum_wait": "モメンタムの条件待ち", "momentum_unknown": "モメンタム未評価",
     "short_evidence_missing": "信用売残の根拠不足", "growth_below_threshold": "成長条件未達",
@@ -25,6 +25,19 @@ LABELS = {
     "short_balance_not_positive": "信用売残が正の値ではない",
     "short_balance_to_volume_below_threshold": "出来高に対する信用売残が条件未達",
     "short_balance_not_accumulating": "信用売残の積み上がりを未確認",
+    "yutai_cross_suspected_general_short_dominant": "一般信用売残偏重（優待クロス疑い・制度売残で再評価）",
+    "institutional_short_report_observed": "機関投資家の空売り残高報告あり（公表対象観測値）",
+    "below_sma50_2d_external_bot_exit": "2営業日連続SMA50割れ（外部Bot日足EXIT相当・要注意）",
+    "high_intraday_stop_risk_atr": "日次ATR14>=5%（場中ストップ耐性に注意）",
+    "high_volatility_risk_off_wait": "市場risk_off時の超高ボラ保留",
+    "consolidation_scope_changed_review": "連結範囲・子会社異動あり（M&A等の比較影響を確認）",
+    "ma_asset_expansion_watch": "連結範囲変更に伴う総資産大幅増（非オーガニック成長を確認）",
+    "high_margin_ps_relief_applied": "高営業利益率・妥当PERによるPS上限緩和を適用",
+    "earnings_quality_mild_caution": "純利益/経常利益比の軽微乖離（営業CF裏付け確認済）",
+    "high_growth_op_verified_oneoff_caution": "高EPS成長（本業営業利益・CFの裏付け確認済）",
+    "momentum_extended_within_b_band": "MA200乖離15%超（B枠モメンタム許容帯内）",
+    "forward_op_contraction_vs_np_growth": "予想営業利益は減益だが予想純利益のみ増益（特益依存を確認）",
+    "defense_inputs_unverified": "ディフェンス指標の一部未確認",
     "extreme_long_balance_growth_with_weak_price": "買残大幅増と株価の弱さ（株価基準日までの21営業日）",
     "long_balance_growth_with_weak_price": "買残増と株価の弱さ（株価基準日までの21営業日）",
     "short_balance_growth_with_weak_price": "売残増と株価の弱さ（株価基準日までの21営業日）",
@@ -225,12 +238,49 @@ def _financial_table(lines: list[str], candidates: list[dict]) -> None:
                       "jquants_daily": "日足時価総額", "disclosed_shares_proxy": "開示株数から推計"}.get(
             record.get("market_cap_source"), "未評価")
         rows.append([record.get("code"), f"{_percent(record.get('op_income_yoy_pct'))}（{annual}期）", interim,
-                     f"{_percent(record.get('forward_np_change'), fraction=True)}（{target}期）", revision,
+                     f"{_percent(record.get('forward_np_change'), fraction=True)}（{target}期）",
+                     _percent(record.get("forward_op_change"), fraction=True), revision,
                      f"実績 {annual}期 {_fmt(record.get('per_actual'))} / 予想 {target}期 {_fmt(record.get('per_forward'))}",
+                     f"{_fmt(record.get('pbr'))} / {_percent(record.get('roe'), fraction=True)} / {_percent(record.get('fcf_yield'), fraction=True)}",
                      f"{_fmt(record.get('per'))}（{basis}、{cap_source}）"])
     _table(lines, ["コード", "通期営業利益・前年比（採点）", "直近累計営業利益・前年同期比（参考）",
-                   "会社予想純利益・前期実績比（採点）", "同一年度の前回公表予想比",
-                   "実績・会社予想PER（倍）", "採点用PER（倍）・時価総額基準"], rows)
+                   "会社予想純利益・前期実績比（採点）", "会社予想営業利益・前期比", "同一年度の前回公表予想比",
+                   "実績・会社予想PER（倍）", "PBR / ROE / FCF利回り", "採点用PER（倍）・時価総額基準"], rows)
+
+
+def _bot_alignment_table(lines: list[str], candidates: list[dict]) -> None:
+    rows = []
+    for record in candidates:
+        long2d = record.get("sma50_200_long_2d")
+        exit2d = record.get("sma50_exit_2d")
+        pos = ("2日連続EXIT相当(SMA50割)" if exit2d is True
+               else "2日連続LONG相当(SMA50&200上)" if long2d is True
+               else "中立/未成立" if long2d is False else "未評価")
+        rows.append([
+            record.get("code"), record.get("sector") or "業種不明",
+            _percent(record.get("distance_from_ma50"), fraction=True),
+            _percent(record.get("distance_from_ma200"), fraction=True),
+            _percent(record.get("atr_14_pct"), fraction=True),
+            _percent(record.get("vol_annual_20d"), fraction=True),
+            pos,
+            _percent(record.get("short_report_observed_ratio_sum"), fraction=True)
+            + (f" ({record.get('short_report_active_holders')}社)" if record.get("short_report_active_holders") else ""),
+        ])
+    _table(lines, ["コード", "業種", "MA50乖離", "MA200乖離", "日次ATR14%", "年率ボラ20d",
+                   "日足SMA50/200参考位置（外部Bot整合）", "機関空売り観測合計"], rows)
+
+
+def _sector_concentration_note(lines: list[str], candidates: list[dict]) -> None:
+    if len(candidates) < 2:
+        return
+    counts = Counter(row.get("sector") or "業種不明" for row in candidates)
+    top_sec, top_n = counts.most_common(1)[0]
+    share = top_n / len(candidates)
+    summary = "、".join(f"{sec} {n}件" for sec, n in counts.most_common())
+    lines.append(f"業種構成: {_escape(summary)}。")
+    if share > 0.30 and top_n >= 2:
+        lines.append(f"業種偏り注意: {_escape(top_sec)} が候補の {share*100:.0f}%（{top_n}/{len(candidates)}件）を占めています。分散登録を検討してください。")
+    lines.append("")
 
 
 def _credit_window(margin: dict, n: int) -> str:
@@ -361,7 +411,9 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
                 old + " / 点 " + _fmt(record.get("recommendation_score")) + " / " + _label(record.get("candidate_lane")),
             ])
         _table(lines, ["順位", "コード", "銘柄", "登録候補点", "成長根拠", "PS / 採点用PER", "価格局面", "信用需給", "旧方式との比較"], overview)
+        _sector_concentration_note(lines, candidates)
         _financial_table(lines, candidates)
+        _bot_alignment_table(lines, candidates)
         lines += ["### 採用根拠と懸念点", ""]
         for record in candidates:
             warnings = []

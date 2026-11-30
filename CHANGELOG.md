@@ -1,5 +1,31 @@
 # Changelog
 
+## 1.5.0 — 2026-11-30
+
+コード版 `1.5.0`、登録候補ロジック `JQ-UNIVERSE-AB-2.0`、基礎データロジック `JQ-STD-CORRECTED-1.2`。全コード・ドキュメント・実キャッシュ（3,690銘柄・過去30ラン）の監査に基づく全面改訂。詳細は [v1.5.0 監査・改善レポート（HTML）](docs/Screening_Audit_and_Upgrade_Report_v1.5.0.html) を参照。
+
+### 基礎データ・バグ修正（`JQ-STD-CORRECTED-1.2`）
+- `consecutive()`・`interim_operating_growth()` で `SigChgInC` / `MatChgSub`（子会社異動・連結範囲変更）をハード除外から監査警告（`consolidation_scope_changed` / `consolidation_scope_flags` / 総資産YoY+40%超の `ma_asset_expansion_watch`）へ降格。会計基準変更・連結/非連結切替・変則決算・日付欠落のハード除外は維持。流動大型925社の比較可能率が 41.6%（385社）→ 94.5%（874社）へ回復。
+- `EarnForecastRevision` で通期予想列が全空欄かつ2Q累計予想列または配当予想列のみ更新された行を通期予想ストリームから分離し、前回有効通期予想への遡及比較を修正（`6101 ツガミ` +32.4% 等、流動大型925社中で消失していた前回予想比を復元）。併せて本業の予想売上（`FSales`/`NxFSales`）・予想営業利益（`FOP`/`NxFOP`）・予想OP修正率・予想配当（`FDivAnn`/`NxFDivAnn`）を抽出。
+- `/equities/valuation` から `MktCap` に加え `PBR`・`ROE`・`FwdROE`・`FwdPER`・`PER` を取り込み、`FCF = CFO + CFI`・`fcf_yield`・`cfo_yield`・`forward_op_yield`・`earnings_yield_forward`・`forward_dividend_yield` を追加（追加APIコストなし）。
+- `Q6` を自己株式（`TrShFY`）控除後の分割調整済み実質流通株数ベース（非増加）へ改訂し、`eps_proxy` も自己株控除後株数へ整合（925社中Q6合格 109社 → 524社）。`earnings_quality()` を `watch`（ハード保留）と `caution`（キャッシュ裏付けあり・警告のみ）へ2段階分離。
+- `technicals()` に `ma_50`・`distance_from_ma50`・`atr_14`・`atr_14_pct`・`sma50_200_long_2d`・`sma50_exit_2d` を追加（外部TradingBot整合参考指標）。
+- `collect_globals()` のカレンダー先読みを `+45日` → `+150日` へ拡大。`update_daily()` へ `/markets/short-sale-report` のオプショナル日次更新を追加し、報告主体別最新残高の観測合計（`short_report_observed_ratio_sum` / `short_report_active_holders`）を算出。
+- `price_frame()` / `share_factor()` の内部ループを `iterrows()` から NumPy 配列走査へ最適化し、オフライン分析を約4倍高速化。
+
+### A・B登録候補ロジック刷新（`JQ-UNIVERSE-AB-2.0`）
+- **A枠**：高マージン優良株のPS上限緩和（営業利益率15%以上かつ予想PER 25倍以下ならPS 4.5まで許容）、予想PER主評価＋益回り非線形採点＋業種相対PS＋PBR＋FCF利回りの複合バリュー、本業予想OP・中間OP・上方修正率の成長反映、低ボラ・DD・自己資本比率のディフェンス軸（10点）および `market_risk_off` 時の超高ボラ自動保留（`high_volatility_risk_off_wait`）を導入。配点は品質30 / 成長25 / 評価30 / ディフェンス10 / 価格局面5。
+- **B枠**：流動大型株の実態に合わせ売残/20日平均出来高閾値を `1.0` → `0.15` へ改訂。`jq_margin.py` に制度信用売残ベース出来高比・変化率を追加し、一般信用売残偏重（75%以上）の優待クロス疑い（実測18社）を自動検出して制度信用売残で再判定。機関空売り観測合計を需給スコアへ補助統合。MA200上方乖離上限をB専用 `30%` へ分離し、本業営業利益・営業CF裏付けのある高成長銘柄の一過性誤除外を解消。配点は品質25 / 成長35 / 評価10 / 持続性20 / 需給10（B参考候補満点70点）。
+- **レポート・外部Bot整合**：`jq_universe_report.py` にPBR/ROE/FCF利回り・予想OP比・外部TradingBot整合表（MA50乖離・ATR14%・2日連続SMA50/200参考位置）・Top10業種偏り警告を追加。同一2026-11-24スナップショット比較で A適格 3社 → 15社、B適格 0社 → 2社、B参考 6社 → 24社。
+
+### 検証基盤・運用高速化・ストレージ・保守性
+- `backtest_ic.py` に凍結TOPIX超過リターン、全ユニバース対象クロスセクションIC（`ic_universe_summary.csv`）、5分位スプレッド（`quintile_stats.csv`）、重複イベント排除集計（`lane_stats_dedup.csv`）、MAE/MFE、外部Bot SMA50-2日割れEXIT近似リターンを追加。
+- `jq_margin_workflow.py` に `published_date` 指定の日次差分一括取得（`prefer_daily_diff=True`、通常一括実行から自動利用、未対応時は従来取得へフォールバック）を実装し、日々の信用残更新を約60分 → 1分未満へ短縮。
+- `jq_screening_workflow.py` の30日全履歴更新を銘柄コードハッシュで20〜30日に分散ローリング化。
+- `Store` に2文字サブディレクトリシャーディング（旧フラットオブジェクト自動フォールバック互換）と安全な `--phase cache-gc`（既定ドライラン、`--apply-gc` で削除）を実装。`write_run()` から完全重複の `screening_offline_{run_id}.csv` を削減。
+- 死蔵していた `generate_detailed_report.py`（特定銘柄ハードコード）を現行 `screening_offline.csv` 対応の汎用単銘柄詳細レポート生成ツールへ刷新。
+- オフライン回帰テスト **373件全件合格**（既存362件＋v1.5.0新規11件）。
+
 ## 1.4.0-rc3 — 2026-11-25
 
 - 通期会社予想を会計範囲・対象年度・公表時刻で統合し、前回公表時点からの修正率を計算。部分訂正の比較可能性フラグには項目別の出典を保持。

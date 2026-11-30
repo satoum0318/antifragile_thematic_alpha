@@ -15,6 +15,13 @@ from dataclasses import asdict
 
 SCHEMA = "jq-screening-workflow-v1"
 FULL_REFRESH_DAYS = 30
+FULL_REFRESH_MIN_DAYS = 20  # Stagger full refreshes across [20, 30] days per symbol to avoid 3-hour spikes
+
+
+def _symbol_refresh_days(api: str) -> int:
+    span = max(1, FULL_REFRESH_DAYS - FULL_REFRESH_MIN_DAYS + 1)
+    offset = sum(ord(ch) * (i + 1) for i, ch in enumerate(str(api))) % span
+    return FULL_REFRESH_MIN_DAYS + offset
 
 
 class _MarginRoot:
@@ -159,8 +166,9 @@ def _due(bot, store, item, kind, api, today, history_years=None):
     timestamp = bot.timestamp(at)
     if kind == 'prices' and item.get('last_full_price_history_years') not in (None, history_years):
         return True
+    refresh_days = _symbol_refresh_days(api)
     return (blob.get('status') != 'complete' or not blob.get('rows') or timestamp is None
-            or (today-timestamp.date()).days >= FULL_REFRESH_DAYS)
+            or (today-timestamp.date()).days >= refresh_days)
 
 
 def _corporate_action_due(bot, store, item):
@@ -365,7 +373,7 @@ def run_screening(bot, args, cfg) -> int:
                         progress.update(phase='信用買残・売残の更新', code=None)
                         margin = bot.jq_margin_workflow.margin_refresh(bot, _MarginClient(client), source_snapshot_id=source_id,
                             only_codes=scope['included_codes'], budget=args.budget or cfg.JQ_DEFAULT_BUDGET,
-                            max_retries=args.max_retries, reset_pending=reset)
+                            max_retries=args.max_retries, reset_pending=reset, prefer_daily_diff=True)
                         reset = False
                         status['margin_snapshot_id'] = margin['snapshot_id']
                         checkpoint('margin', work)

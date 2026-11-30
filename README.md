@@ -2,8 +2,9 @@
 
 J-Quants APIを使用した投資銘柄スクリーニングシステム
 
-コード版 `1.4.0-rc3`。通常メニューの「1」でデータ更新からA・B候補の出力まで実行します。
-登録候補ロジックは `JQ-UNIVERSE-AB-1.2-rc2`。基礎データ計算と旧方式比較は `JQ-STD-CORRECTED-1.1-rc2` で識別します。
+コード版 `1.5.0`。通常メニューの「1」でデータ更新からA・B候補の出力まで実行します。
+登録候補ロジックは `JQ-UNIVERSE-AB-2.0`。基礎データ計算と旧方式比較は `JQ-STD-CORRECTED-1.2` で識別します。
+[v1.5.0 監査・改善レポート（HTML）](docs/Screening_Audit_and_Upgrade_Report_v1.5.0.html) /
 [A・Bの条件・初期値・操作](docs/JQuants_Universe_AB_Implementation.md) /
 [A・B導入前のrc2版へ復元](archive/jquants-1.1.0-rc2-before-ab-20260930/README.md) /
 [信用残の操作・実装範囲](docs/JQuants_Margin_Daily_Implementation.md) /
@@ -93,13 +94,15 @@ output_standard/
 
 完了後は「2」で保存済みレポートを再表示し、詳しく見たい銘柄は「3」で銘柄コードを入力します。選ぶ銘柄はご自身で判断して別の売買Botへ登録し、確認が終わったら `q` で終了してください。次回、最新情報で選び直すときは再び「1」です。
 
-Bには、人が最終判断するための **参考候補を最大2件** 表示します。財務・成長・流動性・評価額を確認できた銘柄から、財務品質・成長・評価額の合計点（既定75点満点）で選び、信用売残の基準未達や履歴不足、株価の弱さ・過熱を併記します。正式なB適格件数・順位とは別欄です。参考候補の全件は `registration_reference_b.csv`、表示する最大2件は `top_registration_reference_b.csv` に保存します。財務不備や重大リスク等が残る銘柄で件数を埋めることはありません。
+Bには、人が最終判断するための **参考候補を最大2件** 表示します。財務・成長・流動性・評価額を確認できた銘柄から、財務品質・成長・評価額の合計点（既定70点満点）で選び、信用売残の基準未達や履歴不足、株価の弱さ・過熱を併記します。正式なB適格件数・順位とは別欄です。参考候補の全件は `registration_reference_b.csv`、表示する最大2件は `top_registration_reference_b.csv` に保存します。財務不備や重大リスク等が残る銘柄で件数を埋めることはありません。
 
 Bの正式な適格判定では、有効な20営業日の売残変化を優先し、未計算なら5営業日の変化を使います。日次信用残の開始直後は履歴が足りず、正式適格0件のまま参考候補だけが表示される場合があります。同日の「1」の繰り返しでは履歴の日数は増えません。変更を反映するには起動中のプログラムを終了・再起動してください。次回の「1」で新しい形式のレポートが保存され、「2」で再表示できます。過去の保存済みレポートは作成時の内容を保持します。
 
 1.4.0-rc2では、非連結企業の会社予想、取得済みの当日決算予定、信用残の比較日、時価総額の取得元、公開時の想定売買日を修正しています。MA200以上でも終値がMA25未満かつ21営業日騰落率が負なら「反落・条件待ち」とし、正式A/Bの候補を保留します。B参考候補には、その価格条件を確認事項として表示します。長期の評価期間は主軸6〜12か月、補助1〜3年です。
 
-1.4.0-rc3では、会社予想の前期実績比と前回公表予想比、実績・会社予想PER、最新累計期間の営業増益率を表示します。信用残は申込日を終点とする5・20営業日の株価と照合できます。取得済み件数と各枠で必要入力が揃った件数はレポートに表示します。変更履歴は [リリースノート](CHANGELOG.md) に記載しています。
+1.4.0-rc3では、会社予想の前期実績比と前回公表予想比、実績・会社予想PER、最新累計期間の営業増益率を表示します。信用残は申込日を終点とする5・20営業日の株価と照合できます。取得済み件数と各枠で必要入力が揃った件数はレポートに表示します。
+
+1.5.0では、コード・実キャッシュ監査に基づく全面改訂を実施しました。主な変更は、(1) `SigChgInC`/`MatChgSub`（子会社異動・連結範囲変更）をハード除外から監査警告へ降格し大型優良株の逆選択を解消、(2) 2Q単体・配当のみの予想修正で通期前回予想比が消失するバグを修正し本業の予想営業利益(`FOP`/`NxFOP`)・予想売上・FCF・`/equities/valuation`全列(`PBR`/`ROE`/`FwdROE`)を抽出、(3) A枠へ予想PER主評価・益回り非線形採点・高マージン優良株のPS上限緩和・PBR/FCF統合・ディフェンス(低ボラ)軸および`risk_off`超高ボラ保護を導入、(4) B枠の売残出来高比を市場実態(0.15)へ調整し一般信用偏重の優待クロスを制度信用売残へ自動分離・機関空売り報告を統合・B専用MA200乖離上限(30%)と本業裏付け付き高成長判定を導入、(5) `Q6`を自己株控除後実質株数ベースへ統一し`earnings_quality`を2段階化、(6) 外部TradingBot整合用の`SMA50`/`ATR14%`・セクター偏り警告を追加、(7) 信用残の日次差分一括取得(`published_date`)・30日全履歴ローリング分散・`short-sale-report`日次更新・カレンダー+150日先読み・キャッシュ2文字シャーディングと`--phase cache-gc`・`backtest_ic.py`のTOPIX超過リターン/MAE/MFE/重複排除/5分位分析を実装しています。詳細は [v1.5.0 監査・改善レポート（HTML）](docs/Screening_Audit_and_Upgrade_Report_v1.5.0.html) および [リリースノート](CHANGELOG.md) を参照してください。
 
 ### コマンドラインオプション
 
@@ -127,6 +130,10 @@ python JQuamtsScreeningBot.py --phase margin_analyze
 
 # fins/summary の生フィールド監査
 python JQuamtsScreeningBot.py --phase fields-audit --budget 50
+
+# 未参照キャッシュオブジェクトの安全な確認（ドライラン／--apply-gc で削除実行）
+python JQuamtsScreeningBot.py --phase cache-gc
+python JQuamtsScreeningBot.py --phase cache-gc --apply-gc
 ```
 
 ### 固定期間リターンの確認
@@ -147,12 +154,13 @@ python backtest_ic.py --master output_standard/history/<実行ID>/screening_offl
 - `JQuamtsScreeningBot.py`: J-Quants V2 Standard オフライン一括スクリーニング
 - `jq_universe.py` / `jq_universe_report.py`: A・Bの登録候補判定と根拠レポート
 - `jq_screening_workflow.py` / `jq_screening_ui.py`: 一括更新・再開・定期再取得と通常メニュー
-- `docs/JQuants_Universe_AB_Implementation.md`: **A・B登録候補の現行仕様**（`JQ-UNIVERSE-AB-1.2-rc2`）
-- `docs/JQuants_Standard_Screening_Logic_Master.md`: **旧方式比較・基礎データ計算の正本**（`JQ-STD-CORRECTED-1.1-rc2`）
+- `docs/Screening_Audit_and_Upgrade_Report_v1.5.0.html`: **v1.5.0 監査・改善レポート（HTML・実データ分析と定量比較）**
+- `docs/JQuants_Universe_AB_Implementation.md`: **A・B登録候補の現行仕様**（`JQ-UNIVERSE-AB-2.0`）
+- `docs/JQuants_Standard_Screening_Logic_Master.md`: **旧方式比較・基礎データ計算の正本**（`JQ-STD-CORRECTED-1.2`）
 - `docs/スクリーニング仕様マニュアル.md`: 正本への案内
 - `docs/archive/スクリーニング仕様マニュアル_pre-jq-std-1.0-rc1.md`: 旧正本アーカイブ
-- `config/theme_tags.yaml`: テーマタグ定義
-- `backtest_ic.py`: 保存済み候補の固定期間リターン・IC確認
+- `generate_detailed_report.py`: `screening_offline.csv` から任意の単銘柄詳細レポートを生成
+- `backtest_ic.py`: 保存済み候補の固定期間リターン・TOPIX超過リターン・MAE/MFE・重複排除・5分位IC確認
 - `.jquants_cache_v2_standard/`: 既定キャッシュ。信用残は専用 `margin_snapshots/` に保存
 - `output_standard/`: 既定出力。信用診断は専用 `margin_history/` に保存
 
