@@ -1,5 +1,29 @@
 # Changelog
 
+## 1.5.1 — 2026-12-03
+
+コード版 `1.5.1`（登録候補ロジック `JQ-UNIVERSE-AB-2.0`、基礎データロジック `JQ-STD-CORRECTED-1.2`）。全コード・実キャッシュ（3,689銘柄）・最新実行結果（`r_20261201_130020_889457_2f5495`）の精密監査で検出したバグを修正。
+
+### バグ修正履歴（基礎データ・収集・分析：`JQuamtsScreeningBot.py`）
+- **決算予定の過去衝突による永久ブロック修正（`earnings_context`）**: ストリーム別の最新公表日時ごとに予定日集合を管理するよう改め、過去の重複公表（2021年等）で最新予定や `earnings_blackout` 保護が潰れるバグを解消（実データ：`3097 物語コーポレーション` の 2027-02-10 予定復旧、`7984 コクヨ` の誤 `conflicting_latest_schedule` 解消）。
+- **自己株控除基準の2期統一（`summary_quality`・`valuation`）**: 当期・前期の片方だけ `TrShFY` が欠損している場合に「自己株控除後」と「発行済総数」を直接比較して `Q6` や `eps_proxy_endshares_yoy_pct` が歪むバグを修正（実データ56銘柄に影響；両期 `treasury_excluded` のときのみ控除後、それ以外は両期 `shares_adjusted` に統一し `q6_basis` に明示）。
+- **決算予定取得失敗時の誤完了フラグ修正（`collect`）**: `fins/earnings-date` 取得失敗時に `required_errors` が立っていても `item['complete'] = True` になっていた不具合を修正し、未完了として再試行キューに残すよう変更。
+- **利益品質の非連続期混入・通貨未確認修正（`earnings_quality`・`analyze_symbol`）**: `consecutive(history, 3)` の範囲を超えた非比較4〜5期目（会計基準変更前・非連結・変則決算等）が `op_margin_z` / `normalized_np` に混入し、4〜5期目欠損で全指標が `None` 落ちするバグを修正（実データ153銘柄で混入、7銘柄で欠測落ち）。併せて `normalized_per` にJPY確認済み時価総額（`mcap_ok`）を渡すよう修正。
+- **株式分割後の予想配当利回り過大計算を防止（`analyze_symbol`）**: `forward_dividend_yield` に `guidance_status == 'valid'`・`currency == 'JPY'`・期末以降の非分割（`share_factor == 1.0`）チェックを追加し、分割前公表DPS÷分割後株価による3〜5倍の水増しを解消（実データ：`6474 不二越`・`4616 川上塗料`・`7921`・`7433 伯東`）。
+- **会社予想の同時刻異四半期衝突・先祖返り・値漏れ修正（`guidance_row`・`guidance_publication`・`guidance`）**: 同一開示時刻に異四半期の訂正短信（例：`4507 塩野義製薬` の 1Q＋2Q 訂正）が出た場合は最新四半期を採用し、後日遅れて公表された旧四半期訂正での先祖返りを防止。`ambiguous` / `missing` 時に `forecast_operating_income` 等が漏れるバグ（実データ：`4565 ネクセラファーマ`）と、前回 `missing` のみの場合に `previous_guidance_disclosed` が残留するバグを解消。
+- **空売りキャッシュ保護と履歴区別（`analyze_symbol`・`update_daily`）**: `short` キャッシュ読込に `try/except` 保護を追加し任意診断破損による銘柄分析失敗を防止。初期90日履歴を持たない日次更新のみの空売りキャッシュは `status='partial_daily_only'` として初期履歴ありの `complete` と区別。`update_daily()` の1行ごと全履歴マージを銘柄別バッチマージへ最適化し `Code` を `.strip().upper()` 正規化。
+- **設定・リプレイ・堅牢性修正**: `Config.load()` で `JQ_RPD` 以外の必須整数項目に `null` がすり抜けて実行時クラッシュするバグと環境変数 `REGISTRATION_RULES` のJSON未パースを修正。`score_snapshot()` で `valuation` 付きスナップショットの過去 `--asof` リプレイ対応と `except DataError` 時の `global_issues` 引き継ぎを修正。`published_at()` の空白時刻フォールバック、ID検証のパストラバーサル（`..`/`.`）拒否、`write_run()` の Windows ディレクトリ置換リトライと `.latest_*` 掃除、`collect_all` の全バッチ累積 `terminal_failed_codes` 集計と終了コード `2` 返却、`collect_globals()` の過去 `asof` 基準窓、`scenario_values()` のゼロ除算ガード、`analyze_symbol()` の `roe` 自己資本ゼロ時フォールバック防止、`attach_registration()` の `selected_codes` セット化を適用。
+
+### バグ修正履歴（A・B登録候補・レポート：`jq_universe.py`・`jq_universe_report.py`）
+- **優待クロスフィルタの汚染変化率漏れ修正（`_supply`・`_b_reference`）**: 優待クロス疑い（`yutai_suspected`）で制度信用売残へ切り替えた際、`std_short_change` が `None`（基準残高ゼロ等）でも総売残の汚染変化率がそのまま残っていたバグを修正（実データ24銘柄）。`_b_reference()` の履歴不足許容判定も制度信用変化列へ整合。
+- **レポートの「採点用PER」・B枠「価格局面」矛盾と日本語ラベル修正**: `jq_universe.py` から実評価PER（`registration_eval_per` / `registration_eval_per_basis`）とルート別価格局面・警告（`registration_{a,b}_price_state` / `registration_{a,b}_price_warnings`）を出力し、`jq_universe_report.py` がこれを表示するよう修正（実データ：`3397 トリドール` で実判定PER 66.24 に対し旧保守PER 200.63 や「過熱・条件待ち」と矛盾表示されていた問題を解消）。未翻訳だった `market_risk_off` および `forward_np_decline_offset_by_op_growth` の日本語ラベルを追加。
+- **大幅最終減益の素通り防止と一過性解除の厳格化（`_growth`・`evaluate`）**: `forward_np_change <= -0.30`（大幅最終減益予想）の場合は `forward_op_change` による救済を禁止（実データ21銘柄の素通りを防止）。`b_core_growth_verified` で `accrual_ratio is None` / `forward_op_change is None`（未開示）を条件充足扱いしていたバグを修正し、解除対象を `eps_growth_too_high_oneoff_risk` のみに限定（`extremely_low_possible_oneoff` は保留維持、実データ17銘柄の誤解除を防止）。`UniverseConfig.validate()` に v1.5.0 新規パラメータの境界検証を追加。
+
+### バグ修正履歴（信用差分・補助ツール：`jq_margin_workflow.py`・`runner.py`・`backtest_ic.py`）
+- **信用残 `published_date` 高速差分取得のフォールバック・整合性修正（`jq_margin_workflow.py`）**: 新規上場銘柄（実運用 2026-12-01 の `667A` 1社）が増えただけで全3,689銘柄の高速差分を放棄し64分フル再収集していた欠陥を修正し、既存銘柄は高速差分更新・新規上場と破損キャッシュ銘柄のみ個別取得するハイブリッド経路へ改善。併せて `old` 破損時の過去履歴消失防止、同一 `(Code, Date)` 矛盾行の上書き防止（`conflicting_rows` 検出維持）、`daily_self_quota_reached` 再送出、検証失敗銘柄の `terminal_failed_codes` 計上漏れ修正、`margin_refresh()` での `screening_scope`（TPM除外）尊重、`margin_analyze()` でのドラフト価格参照警告、`write_margin_run()` の Windows リトライ置換を実装。
+- **`runner.py`・`backtest_ic.py` 修正**: `runner.py` に `--apply-gc` 転送を追加。`backtest_ic.py` の `pool_lane_stats()` に `mean_excess_return`・`mean_mae`・`mean_mfe`・`mean_sma50_exit_return` の集計を追加。
+- **検証**: オフライン回帰テスト **388件全件合格**（既存373件＋v1.5.1新規バグ修正回帰テスト15件）。
+
 ## 1.5.0 — 2026-11-30
 
 コード版 `1.5.0`、登録候補ロジック `JQ-UNIVERSE-AB-2.0`、基礎データロジック `JQ-STD-CORRECTED-1.2`。全コード・ドキュメント・実キャッシュ（3,690銘柄・過去30ラン）の監査に基づく全面改訂。詳細は [v1.5.0 監査・改善レポート（HTML）](docs/Screening_Audit_and_Upgrade_Report_v1.5.0.html) を参照。

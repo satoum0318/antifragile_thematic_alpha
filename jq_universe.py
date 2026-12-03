@@ -132,6 +132,10 @@ class UniverseConfig:
             raise ValueError("A_HIGH_MARGIN_MAX_PS must be at least A_MAX_PS")
         if self.A_HIGH_MARGIN_MAX_FWD_PER <= 0 or self.B_MAX_MA200_DISTANCE <= 0:
             raise ValueError("Positive high-margin PER and B MA200 distance thresholds required")
+        if self.A_RISK_OFF_MAX_ATR_PCT <= 0 or self.A_RISK_OFF_MAX_VOL_ANNUAL <= 0:
+            raise ValueError("Positive risk-off volatility thresholds required")
+        if self.A_HIGH_MARGIN_MIN_OPM > 1. or self.B_YUTAI_GENERAL_SHORT_PCT > 100.:
+            raise ValueError("Percentage/ratio threshold out of range")
         if self.B_MIN_SHORT_TO_VOLUME_20BD <= 0 or self.LONG_PRESSURE_TO_VOLUME <= 0:
             raise ValueError("Positive balance-to-volume thresholds required")
         if self.LONG_EXTREME_CHANGE_PCT < self.LONG_PRESSURE_CHANGE_PCT:
@@ -172,11 +176,12 @@ def _growth(record: dict, rules: UniverseConfig, route: str) -> dict:
     fwd_np = _number(record.get("forward_np_change")) if valid else None
     fwd_op = _number(record.get("forward_op_change")) if valid else None
     # Use core operating-profit guidance alongside net-income guidance so
-    # extraordinary tax/special-loss noise does not penalize genuine core growth.
+    # extraordinary tax/special-loss noise does not penalize genuine core growth,
+    # while never masking a severe net-income drop (<= -30%).
     effective_fwd = fwd_np
     fwd_basis = "forward_np_change"
     if valid and forecast is not None and forecast > 0 and fwd_op is not None:
-        if fwd_np is None or fwd_op > fwd_np:
+        if fwd_np is None or (fwd_np > -.30 and fwd_op > fwd_np):
             effective_fwd = fwd_op
             fwd_basis = "forward_op_change"
     values = {"sales_cagr": _number(record.get("sales_cagr")),
@@ -195,6 +200,8 @@ def _growth(record: dict, rules: UniverseConfig, route: str) -> dict:
         missing.append("guidance_unverified_or_unavailable")
     if valid and forecast <= 0:
         failed.append("forecast_loss_or_zero")
+    if valid and fwd_basis == "forward_op_change" and fwd_np is not None and fwd_np < 0:
+        notes.append("forward_np_decline_offset_by_op_growth")
     if valid and fwd_op is not None and fwd_op <= -.15 and (fwd_np is None or fwd_np >= limits["forward_np_change"]):
         notes.append("forward_op_contraction_vs_np_growth")
     contradiction = any(value is not None and value <= 0 for value in values.values()) or (valid and forecast <= 0)
@@ -288,9 +295,9 @@ def _supply(record: dict, rules: UniverseConfig) -> dict:
     if yutai_suspected and std_short_level is not None:
         eff_short_level = std_short_level
         eff_short_basis = "standardized_margin_short_yutai_filtered"
-        if std_short_change is not None:
-            eff_short_change = std_short_change
-            eff_short_window = std_short_window
+        # Never fall back to total short change when standardized change is missing/zero-baseline.
+        eff_short_change = std_short_change
+        eff_short_window = std_short_window
 
     warnings, observations = [], []
     change21 = _number(record.get("return_21d"))
@@ -350,7 +357,7 @@ def _defense_unit_score(record: dict) -> tuple[float, bool]:
     return sum(parts) / len(parts), True
 
 
-def _b_reference(record, rules, hold, excluded, components, growth, strict_eligible):
+def _b_reference(record, rules, hold, excluded, components, growth, strict_eligible, supply=None):
     """Manual review keeps the financial gates and audited credit observations."""
     allowed = {"short_balance_to_volume_below_threshold", "short_balance_not_accumulating",
                "price_condition:downtrend_wait", "price_condition:overheated_wait", "price_condition:pullback_wait",
@@ -359,8 +366,11 @@ def _b_reference(record, rules, hold, excluded, components, growth, strict_eligi
     # Only a short daily history may waive the change requirement. Invalid
     # observations, corporate actions, and zero baselines remain blockers.
     states, reasons = record.get("margin_metric_states") or {}, record.get("margin_metric_reasons") or {}
-    if isinstance(states, dict) and isinstance(reasons, dict) and all(states.get(f"margin_short_change_{n}bd_pct") == "unavailable"
-           and reasons.get(f"margin_short_change_{n}bd_pct") in {"margin_history_insufficient", "daily_history_insufficient"}
+    chg_prefix = ("margin_std_short_change_"
+                  if isinstance(supply, dict) and supply.get("short_basis") == "standardized_margin_short_yutai_filtered"
+                  else "margin_short_change_")
+    if isinstance(states, dict) and isinstance(reasons, dict) and all(states.get(f"{chg_prefix}{n}bd_pct") == "unavailable"
+           and reasons.get(f"{chg_prefix}{n}bd_pct") in {"margin_history_insufficient", "daily_history_insufficient"}
            for n in (5, 20)):
         allowed.add("short_evidence_missing:short_change_pct")
     blockers = set(hold + excluded) - allowed
@@ -439,18 +449,22 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
     elif record.get("earnings_quality_flag") == "caution":
         warnings.append("earnings_quality_mild_caution")
 
+    peg_warning_set = set(record.get("peg_warnings") or [])
     oneoff_warnings = {"extremely_low_possible_oneoff", "eps_growth_too_high_oneoff_risk"}
-    has_oneoff_warning = bool(oneoff_warnings.intersection(record.get("peg_warnings") or []))
+    has_oneoff_warning = bool(oneoff_warnings.intersection(peg_warning_set))
     # Core operating verification for route B: genuine operating hyper-growth
-    # with cash backing should not be blocked by the legacy EPS > 80% guard.
+    # with verified accrual & valid forward OP guidance may waive ONLY the
+    # EPS > 80% guard (never an extremely-low-PEG one-off warning).
     op_yoy_val = _number(record.get("op_income_yoy_pct"))
     accrual_val = _number(record.get("accrual_ratio"))
     fwd_op_val = _number(record.get("forward_op_change"))
+    guidance_ok = record.get("guidance_status") == "valid"
     b_core_growth_verified = bool(
-        op_yoy_val is not None and op_yoy_val >= 30.
+        "extremely_low_possible_oneoff" not in peg_warning_set
+        and op_yoy_val is not None and op_yoy_val >= 30.
         and record.get("Q2") is True
-        and (accrual_val is None or accrual_val <= .12)
-        and (fwd_op_val is None or fwd_op_val >= rules.B_MIN_FORWARD_GROWTH)
+        and accrual_val is not None and accrual_val <= .12
+        and guidance_ok and fwd_op_val is not None and fwd_op_val >= rules.B_MIN_FORWARD_GROWTH
     )
 
     age = _number(record.get("registration_price_age_bd"))
@@ -466,10 +480,12 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
         price_state = "downtrend_wait"
     if record.get("above_ma200_extended") is True:
         price_state = "overheated_wait"
-    price, ma25, return21 = (_number(record.get(key)) for key in ("price", "ma_25", "return_21d"))
+    adj_close = _number(record.get("adjusted_close"))
+    price_cmp = adj_close if adj_close is not None else _number(record.get("price"))
+    ma25, return21 = (_number(record.get(key)) for key in ("ma_25", "return_21d"))
     dist_ma200 = _number(record.get("distance_from_ma200"))
-    is_pullback = (price is not None and ma25 is not None and return21 is not None
-                   and price < ma25 and return21 < 0)
+    is_pullback = (price_cmp is not None and ma25 is not None and return21 is not None
+                   and price_cmp < ma25 and return21 < 0)
     if price_state in {"trend_transition", "uptrend_continuation"} and is_pullback:
         price_state = "pullback_wait"
     if price_state == "unknown":
@@ -516,8 +532,14 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                or record.get("op_income_stable") not in (True, False) or record.get("Q2") not in (True, False)
                else .6 * passes / 7 + .2 * int(record["op_income_stable"]) + .2 * int(record["Q2"]))
     ps, per = _number(record.get("ps")), _number(record.get("per"))
-    per_fwd = _number(record.get("per_forward"))
-    eval_per = per_fwd if (per_fwd is not None and per_fwd > 0) else per
+    per_fwd = _number(record.get("per_forward")) if guidance_ok else None
+    use_fwd_per = per_fwd is not None and per_fwd > 0
+    eval_per = per_fwd if use_fwd_per else per
+    eval_per_basis = ("forecast" if use_fwd_per
+                      else (record.get("per_selected_basis") if eval_per is not None and record.get("per_selected_basis")
+                            else "actual" if eval_per is not None else "unavailable"))
+    out["registration_eval_per"] = eval_per
+    out["registration_eval_per_basis"] = eval_per_basis
     sector_ps = _number(record.get("ps_vs_sector"))
     op_margin = _number(record.get("operating_margin"))
     pbr = _number(record.get("pbr"))
@@ -543,6 +565,9 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                 route_warnings.append("momentum_extended_within_b_band")
             else:
                 route_hold.append("price_condition:overheated_wait")
+        route_price_warnings = sorted(set(
+            [reason for reason in route_inputs + route_hold if reason.startswith("price_") or reason == "earnings_blackout"]
+            + extra_price_warnings))
 
         # Risk-off defensive guard on route A for extreme volatility
         if route == "a" and record.get("market_regime") == "risk_off":
@@ -652,7 +677,7 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
         route_hold.extend(route_inputs)
         status = "excluded" if route_excluded else "hold" if route_hold else "eligible"
         if route == "b":
-            out.update(_b_reference(record, rules, route_hold, route_excluded, components, growth, status == "eligible"))
+            out.update(_b_reference(record, rules, route_hold, route_excluded, components, growth, status == "eligible", supply))
         out.update({prefix + "eligible": status == "eligible", prefix + "status": status,
                     prefix + "inputs_complete": not route_inputs,
                     prefix + "input_issues": sorted(set(route_inputs)),
@@ -660,6 +685,8 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                     prefix + "reasons": sorted(set(route_excluded + route_hold)),
                     prefix + "warnings": sorted(set(route_warnings + supply["warnings"] +
                                                       (["supply_unassessed"] if supply["reasons"] else []))),
+                    prefix + "price_state": route_price_state,
+                    prefix + "price_warnings": route_price_warnings,
                     "registration_growth_" + route + "_state": growth["state"],
                     "registration_growth_" + route + "_evidence": growth,
                     prefix + "score_coverage": sum(value is not None for value in components.values()) / len(components)})

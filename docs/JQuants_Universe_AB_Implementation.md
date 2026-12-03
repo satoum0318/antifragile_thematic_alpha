@@ -1,7 +1,13 @@
 # A・B登録候補スクリーニング 初期実装
 
-2026-11-30 JST。コード版 `1.5.0`、登録候補ロジック `JQ-UNIVERSE-AB-2.0`（基礎データ `JQ-STD-CORRECTED-1.2`）。実データ監査に基づく大規模改訂を実施しました。[v1.5.0 監査・改善レポート（HTML）](Screening_Audit_and_Upgrade_Report_v1.5.0.html) / [リリースノート](../CHANGELOG.md)
+2026-12-03 JST。コード版 `1.5.1`、登録候補ロジック `JQ-UNIVERSE-AB-2.0`（基礎データ `JQ-STD-CORRECTED-1.2`）。v1.5.0 の全面改訂に続き、実キャッシュ監査で判明した不具合を v1.5.1 で修正しました。[v1.5.0 監査・改善レポート（HTML）](Screening_Audit_and_Upgrade_Report_v1.5.0.html) / [リリースノート・バグ修正履歴](../CHANGELOG.md)
 一括操作の開発ブランチは `feat/jquants-guided-screening-20260930`。A/B初期実装は `feat/jquants-value-growth-swing-20260930` に保存。
+
+v1.5.1 の主なバグ修正は以下のとおりです。
+- B枠の優待クロス検出（`yutai_suspected`）時に制度信用売残変化が `None` なら総売残変化へフォールバックせず欠測扱いとし、汚染変化率の漏れを解消。`_b_reference()` も制度信用変化列へ整合。
+- A/B 実評価PER（`registration_eval_per` / `registration_eval_per_basis`）とルート別価格局面・警告（`registration_{a,b}_price_state` / `registration_{a,b}_price_warnings`）を出力し、レポート表示（採点用PER・B枠過熱許容帯・`market_risk_off` 日本語ラベル）と実判定の矛盾を解消。
+- `forward_np_change <= -0.30`（大幅最終減益）の予想営業利益による救済を禁止し、`b_core_growth_verified` の一過性解除は `accrual_ratio`・`forward_op_change` 確認済みかつ `eps_growth_too_high_oneoff_risk` 単独に限定（`extremely_low_possible_oneoff` は保留維持）。
+- 信用残の `published_date` 高速差分取得を新規上場銘柄混在でも既存銘柄へ適用し、新規上場・破損キャッシュ銘柄のみ個別取得するハイブリッド方式へ修正。併せて `conflicting_rows` 検出維持・失敗銘柄の `terminal_failed_codes` 計上・`screening_scope`（TPM除外）尊重・ドラフト参照警告を追加。
 
 v1.5.0 (`JQ-UNIVERSE-AB-2.0`) の主な改訂点は以下のとおりです。
 - `SigChgInC` / `MatChgSub`（子会社異動・連結範囲変更）をハード比較不能から監査警告へ分離し、総資産大幅増（+40%超）を非オーガニック成長確認事項として記録。

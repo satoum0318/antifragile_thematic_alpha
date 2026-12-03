@@ -602,20 +602,26 @@ def pool_lane_stats(lane_frames: List[pd.DataFrame]) -> pd.DataFrame:
     df = _concat_nonempty(lane_frames)
     if df.empty:
         return df
-    out = df.groupby(["lane", "horizon_col"], as_index=False).agg(
-        n_snapshots=("n", "size"),
-        mean_return=("mean_return", "mean"),
-        median_return=("median_return", "mean"),
-        hit_rate=("hit_rate", "mean"),
-        worst=("worst", "min"),
-        best=("best", "max"),
-        total_n=("n", "sum"),
-        target_count=("target_count", "sum"),
-        evaluated_count=("evaluated_count", "sum"),
-        missing_count=("missing_count", "sum"),
-    )
-    for c in ("mean_return", "median_return", "hit_rate", "worst", "best"):
-        out[c] = out[c].round(4)
+    agg_spec: Dict[str, Tuple[str, str]] = {
+        "n_snapshots": ("n", "size"),
+        "mean_return": ("mean_return", "mean"),
+        "median_return": ("median_return", "mean"),
+        "hit_rate": ("hit_rate", "mean"),
+        "worst": ("worst", "min"),
+        "best": ("best", "max"),
+        "total_n": ("n", "sum"),
+        "target_count": ("target_count", "sum"),
+        "evaluated_count": ("evaluated_count", "sum"),
+        "missing_count": ("missing_count", "sum"),
+    }
+    optional_means = ("mean_excess_return", "mean_mae", "mean_mfe", "mean_sma50_exit_return")
+    for col in optional_means:
+        if col in df.columns:
+            agg_spec[col] = (col, "mean")
+    out = df.groupby(["lane", "horizon_col"], as_index=False).agg(**agg_spec)
+    for c in ("mean_return", "median_return", "hit_rate", "worst", "best", *optional_means):
+        if c in out.columns:
+            out[c] = out[c].round(4)
     return out
 
 

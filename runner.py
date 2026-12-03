@@ -49,6 +49,8 @@ def _build_bot_argv(args: argparse.Namespace) -> List[str]:
             argv += ["--" + name.replace("_", "-"), str(value)]
     if getattr(args, "once", False):
         argv.append("--once")
+    if getattr(args, "apply_gc", False) and args.phase == "cache-gc":
+        argv.append("--apply-gc")
     return argv
 
 
@@ -84,6 +86,7 @@ def main():
     parser.add_argument("--information-cutoff")
     parser.add_argument("--update-from")
     parser.add_argument("--once", action="store_true")
+    parser.add_argument("--apply-gc", action="store_true")
     args = parser.parse_args()
     return invoke_jquants_screening_bot(args)
 

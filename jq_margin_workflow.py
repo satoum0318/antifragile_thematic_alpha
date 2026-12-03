@@ -73,7 +73,7 @@ class MarginProgress:
 
 
 def _identifier(bot, value):
-    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+", value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]*", value) or ".." in value:
         raise bot.DataError("invalid_margin_snapshot_id")
     return value
 
@@ -148,28 +148,34 @@ def _nonempty_success_ref(bot, store, item):
     return None
 
 
-def _try_published_date_diff(bot, client, snapshot, previous, selected, targets, progress):
-    """Fast path: fetch recent published_date pages (~7 days) instead of 3,690 per-symbol calls.
+def _try_published_date_diff(bot, client, snapshot, previous, selected, targets, progress,
+                             retry_counts, terminal, max_retries):
+    """Fast path: fetch recent published_date pages (~7 days) instead of per-symbol calls.
 
-    Eligible only when a recent complete margin snapshot (<=14 calendar days old)
-    already holds valid histories for every selected code. Any unexpected error
-    falls back cleanly to the per-symbol collector without mutating snapshot.
+    Updates all symbols that already have a recent complete margin history (<=14
+    calendar days old). Newly listed symbols or symbols with corrupt cached history
+    are left in the queue for targeted per-symbol collection instead of forcing a
+    full-universe fallback.
     """
     if not previous or previous.get("status") != "complete":
-        return False
+        return set()
     prev_end = bot.date(previous.get("window_to"))
     today = bot.now_jst().date()
     if prev_end is None or (today - prev_end).days > 14:
-        return False
+        return set()
     store = client.store
     prev_symbols = previous.get("symbols") or {}
-    if not all(code in prev_symbols and prev_symbols[code].get("last_attempt_status") == "complete"
-               and prev_symbols[code].get("margin_ref") for code in selected):
-        return False
+    diff_eligible = [
+        code for code in selected
+        if code in prev_symbols and prev_symbols[code].get("last_attempt_status") == "complete"
+        and prev_symbols[code].get("margin_ref")
+    ]
+    if not diff_eligible or len(diff_eligible) * 2 < len(selected):
+        return set()
     # Re-check 6 calendar days of overlap to capture late corrections.
     diff_start = min(prev_end, today) - dt.timedelta(days=6)
-    by_api = {targets[code]["api_code"]: code for code in selected}
-    new_rows_by_code = {code: [] for code in selected}
+    by_api = {targets[code]["api_code"]: code for code in diff_eligible}
+    new_rows_by_code = {code: [] for code in diff_eligible}
     raw_refs = []
     day = diff_start
     total_days = (today - diff_start).days + 1
@@ -178,12 +184,12 @@ def _try_published_date_diff(bot, client, snapshot, previous, selected, targets,
         try:
             blob = client.fetch("markets/margin-interest", {"published_date": str(day)})
         except (bot.CollectionError, KeyError, AssertionError) as exc:
-            if isinstance(exc, bot.AuthError) and "401" in str(exc):
+            if (isinstance(exc, bot.AuthError) and "401" in str(exc)) or "daily_self_quota_reached" in str(exc):
                 raise
             bot.LOG.info("[信用残差分フォールバック] published_date取得を通常取得へ切替えます: %s", exc)
-            return False
+            return set()
         if blob.get("status") != "complete":
-            return False
+            return set()
         raw_refs.append(store.put(blob))
         for raw in blob.get("rows", []):
             code = by_api.get(str(raw.get("Code") or "").strip().upper())
@@ -194,22 +200,37 @@ def _try_published_date_diff(bot, client, snapshot, previous, selected, targets,
 
     window_from = bot.date(snapshot["window_from"])
     observed = bot.now_jst().isoformat()
-    for code in selected:
+    handled = set()
+    for code in diff_eligible:
+        old = _read_optional_bundle(bot, store, prev_symbols[code].get("margin_ref"))
+        if old.get("status") != "complete":
+            # Corrupt/missing prior history must fall back to full per-symbol fetch.
+            continue
         item = snapshot["symbols"][code]
         api_code = targets[code]["api_code"]
-        old = _read_optional_bundle(bot, store, prev_symbols[code].get("margin_ref"))
-        merged = {}
+        old_by_key = {}
         for row in old.get("rows", []):
             d = bot.date(row.get("Date"))
             if d is not None and window_from is not None and d < window_from:
                 continue
-            merged[(str(row.get("Code")), str(row.get("Date")))] = row
+            old_by_key[(str(row.get("Code")), str(row.get("Date")))] = row
+        new_by_key: dict[tuple[str, str], list[dict]] = {}
         for row in new_rows_by_code[code]:
             d = bot.date(row.get("Date"))
             if d is not None and window_from is not None and d < window_from:
                 continue
-            merged[(str(row.get("Code")), str(row.get("Date")))] = row
-        rows_sorted = [merged[k] for k in sorted(merged)]
+            key = (str(row.get("Code")), str(row.get("Date")))
+            bucket = new_by_key.setdefault(key, [])
+            # Preserve distinct payloads for the same (Code, Date) so adapt_margin_bundle
+            # still catches conflicting_rows instead of silently overwriting.
+            if all(existing != row for existing in bucket):
+                bucket.append(row)
+        rows_sorted = []
+        for key in sorted(set(old_by_key) | set(new_by_key)):
+            if key in new_by_key:
+                rows_sorted.extend(new_by_key[key])
+            else:
+                rows_sorted.append(old_by_key[key])
         raw_bundle = {
             "status": "complete", "rows": rows_sorted, "endpoint": "markets/margin-interest",
             "params": {"published_date_diff_from": str(diff_start), "published_date_diff_to": str(today), "code": api_code},
@@ -226,16 +247,25 @@ def _try_published_date_diff(bot, client, snapshot, previous, selected, targets,
             collected_at=observed, adapter_status=adapted.get("adapter_status"),
             adapter_version=adapted.get("adapter_version"),
         )
+        snapshot["attempted_codes"].append(code)
         if accepted:
             item["last_success_ref"] = item["margin_ref"]
+            retry_counts.pop(code, None)
             snapshot["batch_success_count"] += 1
+            handled.add(code)
         else:
             snapshot["batch_incomplete_count"] += 1
             snapshot["errors"].append({"code": code, "status": attempt_status, "reason": adapted.get("adapter_reasons")})
-    snapshot["attempted_codes"] = list(selected)
-    snapshot["collection_mode"] = "published_date_daily_diff"
-    snapshot["diff_window"] = {"from": str(diff_start), "to": str(today)}
-    return True
+            retry_counts[code] = retry_counts.get(code, 0) + 1
+            if retry_counts[code] >= max_retries:
+                handled.add(code)
+                if code not in terminal:
+                    terminal.append(code)
+    if handled:
+        snapshot["collection_mode"] = ("published_date_daily_diff"
+                                       if len(handled) == len(selected) else "published_date_daily_diff_plus_new")
+        snapshot["diff_window"] = {"from": str(diff_start), "to": str(today)}
+    return handled
 
 
 def margin_refresh(bot, client, source_snapshot_id=None, budget=800,
@@ -298,7 +328,7 @@ def _margin_refresh_checkpoint(bot, client, source_snapshot_id, budget,
         targets = snapshot["targets"]
     else:
         master_ref = source.get("globals", {}).get("master")
-        master = bot.master_records(bot.bundle_rows(store, master_ref))
+        master = bot.screening_master_records(bot.bundle_rows(store, master_ref), source)
         selected = requested or [m["code"] for m in master if m["instrument_type"] == "stock"]
         if requested:
             selected = [bot.resolve_code(c, master) for c in requested]
@@ -371,11 +401,18 @@ def _margin_refresh_checkpoint(bot, client, source_snapshot_id, budget,
             snapshot["calendar_status"] = "complete"
             snapshot.pop("calendar_reason", None)
 
-        if prefer_daily_diff and not journal and _try_published_date_diff(
-                bot, client, snapshot, previous, selected, targets, progress):
-            queue.clear()
-            snapshot["status"] = "partial" if snapshot["batch_incomplete_count"] or snapshot.get("calendar_status") != "complete" else "complete"
-            return snapshot
+        if prefer_daily_diff and not journal:
+            diff_handled = _try_published_date_diff(
+                bot, client, snapshot, previous, selected, targets, progress,
+                retry_counts, terminal, max_retries)
+            if diff_handled:
+                queue[:] = [c for c in queue if c not in diff_handled]
+                pending = list(queue)
+                progress_completed = sum(i.get("last_attempt_status") == "complete" for i in snapshot["symbols"].values())
+                progress.update(completed=progress_completed, pending=len(queue))
+                if not queue:
+                    snapshot["status"] = "partial" if terminal or snapshot["batch_incomplete_count"] or snapshot.get("calendar_status") != "complete" else "complete"
+                    return snapshot
 
         for code in pending[:budget]:
             item = snapshot["symbols"][code]
@@ -527,6 +564,8 @@ def margin_analyze(bot, store, margin_snapshot_id=None, cutoff=None):
             "selected_codes": snapshot["selected_codes"], "pending_codes": snapshot["pending_codes"],
             "terminal_failed_codes": snapshot["terminal_failed_codes"],
             "adapter_versions": sorted({i["adapter_version"] for i in snapshot["symbols"].values() if i.get("adapter_version")}),
+            "price_source_warning": ("source_snapshot_is_pre_daily_update_draft"
+                                     if source.get("screening_stage") == "staged_not_published" else None),
             "pit_quality": "saved_observed_versions_only_not_guaranteed_original_publication_vintage"}
     return records, meta
 
@@ -557,6 +596,8 @@ def write_margin_run(bot, records, meta, output):
              "現在の信用観測を表示します。元順位・推奨点・新規買い可否は再計算していません。",
              "空欄・未取得・対象外・失敗は安全を意味しません。金額はAPI原値・単位未確認です。",
              "開発検証と実データによる運用確認は別です。この出力は運用監査完了を証明しません。", "",
+             *(["注意: 参照元スナップショットは日次差分更新前の中間保存のため、最新営業日の価格・出来高が未反映の銘柄があります。", ""]
+               if manifest.get("price_source_warning") else []),
              "信用買残・信用売残を併記します。残高の増減だけで買い・売りを判定しません。", "",
              "## 信用買残・信用売残", "",
              "|コード|銘柄|状態|申込日|公表日|取得確認時刻|信用買残株数|信用売残株数|信用倍率|倍率状態・空欄理由|価格日より後|前回観測日|",
@@ -590,7 +631,8 @@ def write_margin_run(bot, records, meta, output):
         manifest["source_hashes"] = {p.name: hashlib.sha256(p.read_bytes()).hexdigest() for p in
                                      (Path(__file__), Path(__file__).with_name("jq_margin.py"), Path(bot.__file__)) if p.is_file()}
         bot.atomic_json(stage / "manifest.json", manifest)
-        os.replace(stage, final)
+        replace_fn = getattr(bot, "_replace_with_retry", os.replace)
+        replace_fn(stage, final)
         bot.atomic_json(output / "latest_margin_run.json", {"run_id": run_id, "history_path": str(final.resolve())})
         return final
     except BaseException:

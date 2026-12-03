@@ -52,7 +52,7 @@ import jq_screening_ui
 
 LOGIC_VERSION = 'JQ-STD-CORRECTED-1.2'
 REGISTRATION_LOGIC_VERSION = jq_universe.UNIVERSE_LOGIC_VERSION
-CODE_VERSION = '1.5.0'
+CODE_VERSION = '1.5.1'
 CACHE_SCHEMA = 'jq-standard-raw-v1'
 JST = dt.timezone(dt.timedelta(hours=9))
 BASE_URL = 'https://api.jquants.com/v2'
@@ -163,7 +163,7 @@ def published_at(row: dict, day_key: str = 'DiscDate', time_key: str = 'DiscTime
     if d is None:
         return None
     # Date-only releases are conservatively available at the END of that day.
-    s = str(row.get(time_key) or '23:59:59').strip()
+    s = str(row.get(time_key) or '').strip() or '23:59:59'
     try:
         t = dt.time.fromisoformat(s)
     except ValueError:
@@ -217,6 +217,28 @@ def digest(obj: Any) -> str:
     return hashlib.sha256(encoded(obj)).hexdigest()
 
 
+def _replace_with_retry(src: Path | str, dst: Path | str) -> None:
+    # Windows readers/scanners can briefly deny replacement even after our
+    # own handle is closed. Keep the old target intact throughout each retry.
+    delays = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0)
+    for attempt in range(len(delays) + 1):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if getattr(exc, 'winerror', None) not in {5, 32, 33} or attempt == len(delays):
+                raise
+            if attempt == 0:
+                LOG.warning('[保存再試行] %s の置き換えが拒否されました。短い待機を挟んで再試行します: %s', dst, exc)
+            time.sleep(delays[attempt])
+
+
+def _valid_identifier(ident: Any) -> bool:
+    return (isinstance(ident, str)
+            and bool(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', ident))
+            and '..' not in ident)
+
+
 def atomic_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix='.'+path.name+'.', dir=path.parent)
@@ -225,19 +247,7 @@ def atomic_bytes(path: Path, data: bytes) -> None:
             out.write(data)
             out.flush()
             os.fsync(out.fileno())
-        # Windows readers/scanners can briefly deny replacement even after our
-        # own handle is closed. Keep the old file intact throughout each retry.
-        delays = (0.05, 0.1, 0.2, 0.4, 0.8, 1.0, 1.0, 1.0)
-        for attempt in range(len(delays)+1):
-            try:
-                os.replace(tmp, path)
-                break
-            except OSError as exc:
-                if getattr(exc, 'winerror', None) not in {5, 32, 33} or attempt == len(delays):
-                    raise
-                if attempt == 0:
-                    LOG.warning('[保存再試行] %s の置き換えが拒否されました。短い待機を挟んで再試行します: %s', path, exc)
-                time.sleep(delays[attempt])
+        _replace_with_retry(tmp, path)
     finally:
         try:
             os.unlink(tmp)
@@ -379,19 +389,30 @@ class Config:
         defaults = cls()
         for key in known:
             if key.isupper() and key in os.environ and os.environ[key].strip():
-                raw[key] = os.environ[key]
+                if key == 'REGISTRATION_RULES':
+                    try:
+                        raw[key] = json.loads(os.environ[key])
+                    except ValueError as exc:
+                        raise DataError('Invalid JSON in REGISTRATION_RULES env') from exc
+                else:
+                    raw[key] = os.environ[key]
         for key,v in list(raw.items()):
             base = getattr(defaults,key)
             if isinstance(base,bool):
                 raw[key] = boolean(v)
                 if raw[key] is None:
                     raise DataError('Missing boolean: '+key)
-            elif isinstance(base,int) or key == 'JQ_RPD':
+            elif key == 'JQ_RPD':
                 if v is not None:
                     nv = number(v)
                     if nv is None or not nv.is_integer():
                         raise DataError('Expected integer: '+key)
                     raw[key] = int(nv)
+            elif isinstance(base,int):
+                nv = number(v)
+                if nv is None or not nv.is_integer():
+                    raise DataError('Expected integer: '+key)
+                raw[key] = int(nv)
             elif isinstance(base,float):
                 raw[key] = number(v)
                 if raw[key] is None:
@@ -843,7 +864,7 @@ def normalize_statements(rows: list[dict], api_code: str, code: str,
                          cutoff: dt.datetime, cfg: Config) -> tuple[list[dict],list[str]]:
     out, issues=[],[]
     for raw in rows:
-        if str(raw.get('Code') or '').upper()!=api_code:
+        if str(raw.get('Code') or '').strip().upper()!=api_code:
             issues.append('financial_code_mismatch')
             continue
         s=normalize_statement(raw,code,cfg)
@@ -1046,6 +1067,13 @@ def adjust_financial_shares(history: list[dict], frame: pd.DataFrame, asof: dt.d
         s['dps_basis_status']='verified' if dps_factor is not None else 'per_share_basis_unverified'
 
 
+def _matched_share_pair(c: dict, p: dict) -> tuple[Optional[float], Optional[float], str]:
+    """Compare treasury-excluded net shares only when both periods share that basis."""
+    if c.get('net_shares_basis') == 'treasury_excluded' and p.get('net_shares_basis') == 'treasury_excluded':
+        return number(c.get('net_shares_adjusted')), number(p.get('net_shares_adjusted')), 'net_shares_non_increasing_treasury_excluded'
+    return number(c.get('shares_adjusted')), number(p.get('shares_adjusted')), 'issued_shares_non_increasing_basis_matched'
+
+
 def summary_quality(history: list[dict]) -> dict:
     c=history[0] if history else {}
     p=history[1] if len(history)>1 else {}
@@ -1055,8 +1083,7 @@ def summary_quality(history: list[dict]) -> dict:
     def non_increasing(a,b):
         return None if a is None or b is None else bool(a<=b*(1+1e-9))
     np0,cf=number(c.get('net_income')),number(c.get('operating_cash_flow'))
-    cur_net_sh = number(c.get('net_shares_adjusted')) if c.get('net_shares_adjusted') is not None else number(c.get('shares_adjusted'))
-    prev_net_sh = number(p.get('net_shares_adjusted')) if p.get('net_shares_adjusted') is not None else number(p.get('shares_adjusted'))
+    cur_net_sh, prev_net_sh, q6_basis = _matched_share_pair(c, p)
     strict_decrease = greater(prev_net_sh, cur_net_sh) if comp else None
     q={
         'Q1':None if np0 is None else np0>0,
@@ -1064,7 +1091,7 @@ def summary_quality(history: list[dict]) -> dict:
         'Q3':greater(cf,np0),
         'Q4':greater(div(np0,c.get('total_assets')),div(p.get('net_income'),p.get('total_assets'))) if comp else None,
         'Q5':greater(div(cf,c.get('revenue')),div(p.get('operating_cash_flow'),p.get('revenue'))) if comp else None,
-        # Q6 aligns with Piotroski EQ_OFFER (no net dilution after treasury shares)
+        # Q6 aligns with Piotroski EQ_OFFER (no net dilution on a matched share basis)
         'Q6':non_increasing(cur_net_sh, prev_net_sh) if comp else None,
         'Q7':None,
     }
@@ -1075,7 +1102,7 @@ def summary_quality(history: list[dict]) -> dict:
             'quality_normalized_9':9.*k/n if n else None,'quality_model':'summary_quality_7',
             'quality_missing_items':[key for key,v in q.items() if v is None],
             'share_count_strictly_decreased':strict_decrease,
-            'q6_basis':'net_shares_non_increasing_treasury_excluded'}
+            'q6_basis':q6_basis}
 
 
 def guidance_row(statement: dict, base: dict) -> Optional[dict]:
@@ -1125,11 +1152,18 @@ def guidance_row(statement: dict, base: dict) -> Optional[dict]:
     return {'period': (start, end), 'profit': profit, 'sales': sales, 'op': op, 'fdiv': fdiv,
             'eps': number(raw.get(eps_key)), 'revision': revision, 'withdrawn': withdrawn,
             'disc_no': statement['disc_no'],
+            'period_end': statement['period_end'], 'period_type': statement['period_type'],
             'source': 'fy_next_guidance' if annual else 'quarter_or_revision_guidance'}
 
 
 def guidance_publication(rows: list[dict]) -> tuple[str, Optional[float], Optional[float], Optional[float], Optional[float], Optional[float]]:
     """Resolve same-scope documents for one target FY at one disclosure instant."""
+    # When restatements of two different quarters (e.g., 1Q and 2Q) are published
+    # at the exact same timestamp, keep the most recent quarter's statements.
+    if len(rows) > 1 and all(not r['revision'] and r.get('period_end') is not None for r in rows):
+        latest_pe = max(r['period_end'] for r in rows)
+        if any(r['period_end'] != latest_pe for r in rows):
+            rows = [r for r in rows if r['period_end'] == latest_pe]
     profits = {r['profit'] for r in rows if r['profit'] is not None and not r['withdrawn']}
     sales_values = {r['sales'] for r in rows if r.get('sales') is not None and not r['withdrawn']}
     op_values = {r['op'] for r in rows if r.get('op') is not None and not r['withdrawn']}
@@ -1144,9 +1178,9 @@ def guidance_publication(rows: list[dict]) -> tuple[str, Optional[float], Option
     op = next(iter(op_values), None) if len(op_values) == 1 else None
     fdiv = next(iter(fdiv_values), None) if len(fdiv_values) == 1 else None
     if any(r['revision'] and r['profit'] is None for r in rows):
-        return 'ambiguous', None, eps, sales, op, fdiv
+        return 'ambiguous', None, None, None, None, None
     if not profits:
-        return 'missing', None, eps, sales, op, fdiv
+        return 'missing', None, None, None, None, None
     return 'valid', profits.pop(), eps, sales, op, fdiv
 
 
@@ -1181,6 +1215,20 @@ def guidance(statements: list[dict], history: list[dict]) -> dict:
                 invalid_at, invalid_end = at, period_end
             continue
         publications.setdefault(at, []).append(row)
+    # Prevent a delayed restatement of an older quarter (e.g., 1Q correction filed
+    # after 2Q results) from overwriting or polluting a newer quarter's forecast.
+    filtered_publications = {}
+    seen_stmt_period_end: Optional[dt.date] = None
+    for at in sorted(publications):
+        rows_at = publications[at]
+        if all(not r['revision'] and r.get('period_end') is not None for r in rows_at):
+            max_pe = max(r['period_end'] for r in rows_at)
+            if seen_stmt_period_end is not None and max_pe < seen_stmt_period_end:
+                continue
+            if seen_stmt_period_end is None or max_pe > seen_stmt_period_end:
+                seen_stmt_period_end = max_pe
+        filtered_publications[at] = rows_at
+    publications = filtered_publications
     times = sorted(publications, reverse=True)
     if invalid_at is not None and (not times or invalid_at > times[0]):
         result.update(guidance_status='rejected_period', forward_guidance_warning='forward_period_mismatch_or_unknown',
@@ -1208,8 +1256,6 @@ def guidance(statements: list[dict], history: list[dict]) -> dict:
                 break
             previous_status, previous_profit, _, _, previous_op, _ = guidance_publication(publications[prev_time])
             if previous_status == 'missing':
-                if result['previous_guidance_disclosed'] is None:
-                    result['previous_guidance_disclosed'] = prev_time.isoformat()
                 continue
             result['previous_guidance_disclosed'] = prev_time.isoformat()
             if previous_status == 'valid':
@@ -1227,8 +1273,7 @@ def valuation(mcap: Any, history: list[dict], guide: dict, currency_ok: bool=Tru
     m=number(mcap) if currency_ok else None
     actual=div(m,ni);forward=div(m,fni)
     cons=div(m,min(ni,fni)) if ni is not None and fni is not None else actual
-    sh_c = c.get('net_shares_adjusted') if c.get('net_shares_adjusted') is not None else c.get('shares_adjusted')
-    sh_p = p.get('net_shares_adjusted') if p.get('net_shares_adjusted') is not None else p.get('shares_adjusted')
+    sh_c, sh_p, _ = _matched_share_pair(c, p)
     epc=div(ni,sh_c);epp=div(p.get('net_income'),sh_p)
     eg=growth(epc,epp,100.) if consecutive(history,2) else None
     return {'ps':div(m,c.get('revenue')),'per_actual':actual,'per_forward':forward,
@@ -1256,7 +1301,10 @@ def earnings_quality(history: list[dict], market_cap: Optional[float]=None) -> d
             cautions.append('np_ordinary_bridge_mild_outlier')
     z=None;normalized_np=normalized_eps=normalized_per=gap=None
     if consecutive(history,3):
-        margins=[div(x.get('operating_income'),x.get('revenue')) for x in history]
+        span=3
+        while span<len(history) and consecutive(history,span+1):
+            span+=1
+        margins=[div(x.get('operating_income'),x.get('revenue')) for x in history[:span]]
         if all(x is not None for x in margins):
             sd=float(np.std(margins[1:]))
             z=(margins[0]-float(np.median(margins[1:])))/(sd or .01)
@@ -1347,9 +1395,9 @@ def earnings_context(rows: list[dict], api_code: str, cutoff: dt.datetime,
                      sessions: pd.DatetimeIndex, next_trade: Optional[dt.date], cfg: Config) -> dict:
     # Latest publication within each quarter/year-end-month-day stream. FYE is
     # NOT converted into a fiscal year. Past schedules never become future ones.
-    streams={};ambiguous=False
+    streams: dict[tuple, tuple[dt.datetime, set[Any], dict]] = {}
     for r in rows:
-        if str(r.get('Code','')).upper()!=api_code:
+        if str(r.get('Code','')).strip().upper()!=api_code:
             raise DataError('earnings_code_mismatch')
         pub=published_at(r,'PubDate','PubTime')
         observed=timestamp(r.get('_first_observed_at'))
@@ -1359,13 +1407,20 @@ def earnings_context(rows: list[dict], api_code: str, cutoff: dt.datetime,
         if pub is None or pub>cutoff:
             continue
         key=(r.get('FQName'),str(r.get('FYE') or ''))
+        sch_key=date(r.get('SchDate'))
         prev=streams.get(key)
-        if prev and pub==prev[0] and r.get('SchDate')!=prev[1].get('SchDate'):
+        if prev is None or pub>prev[0]:
+            streams[key]=(pub, {sch_key}, r)
+        elif pub==prev[0]:
+            prev[1].add(sch_key)
+            streams[key]=(pub, prev[1], r)
+    future=[];unknown_update=False;ambiguous=False
+    for pub,sch_dates,r in streams.values():
+        if len(sch_dates)>1:
+            # Only a conflict at a stream's latest publication invalidates the schedule.
             ambiguous=True
-        if prev is None or pub>=prev[0]: streams[key]=(pub,r)
-    future=[];unknown_update=False
-    for pub,r in streams.values():
-        scheduled=date(r.get('SchDate'))
+            continue
+        scheduled=next(iter(sch_dates))
         if scheduled is None:
             unknown_update=True
         elif next_trade is not None and scheduled>=next_trade:
@@ -1989,7 +2044,7 @@ def scenario_values(r: dict, cfg: Config, cutoff: dt.datetime) -> dict:
         o['scenario_status']='share_change_model_required';return o
     if any(not isinstance(sc.get(s),dict) or number(sc[s].get('np')) is None or number(sc[s].get('per')) is None for s in ('bear','base','bull')):
         o['scenario_status']='all_three_scenarios_required';return o
-    if r.get('market_cap') is None or r.get('price') is None:
+    if r.get('market_cap') is None or r.get('price') is None or r['market_cap'] <= 0 or r['price'] <= 0:
         o['scenario_status']='valuation_missing';return o
     for side in ('bear','base','bull'):
         ni,pe=number(sc[side]['np']),number(sc[side]['per'])
@@ -2257,7 +2312,7 @@ class Store:
         if ident is None:
             if not p.exists():return {}
             ident=json.loads(p.read_text('utf-8'))['snapshot_id']
-        if not re.fullmatch(r'[A-Za-z0-9_.-]+',ident):raise DataError('invalid_snapshot_id')
+        if not _valid_identifier(ident):raise DataError('invalid_snapshot_id')
         path=self.root/'snapshots'/(ident+'.json')
         if not path.exists():raise DataError('snapshot_not_found:'+ident)
         out=json.loads(path.read_text('utf-8'))
@@ -2605,7 +2660,8 @@ def valuation_index(rows: list[dict], asof: dt.date, master: list[dict]) -> dict
 
 def collect_globals(client: Client, asof: Optional[dt.date]=None) -> tuple[dict,dt.date]:
     now=now_jst()
-    start=add_months(now.date(),-12*client.cfg.ADJUSTMENT_HISTORY_YEARS)-dt.timedelta(days=10)
+    base_day=min(now.date(), asof) if asof else now.date()
+    start=add_months(base_day,-12*client.cfg.ADJUSTMENT_HISTORY_YEARS)-dt.timedelta(days=10)
     LOG.info('[準備 1/3] 取引カレンダーを取得しています')
     calendar_blob=client.fetch('markets/calendar',{'from':start.isoformat(),'to':(now.date()+dt.timedelta(days=150)).isoformat()})
     if not calendar_blob['rows']:raise CollectionError('calendar_empty')
@@ -2834,7 +2890,12 @@ def collect(client: Client, budget: int, force: bool=False, only_codes: Optional
                 item['margin'] = skipped
                 item['short'] = skipped
 
-            item['complete'] = bool(bundle_rows(store, item.get('prices')) and bundle_rows(store, item.get('summary')))
+            item['complete'] = bool(
+                not required_errors
+                and item.get('earnings')
+                and bundle_rows(store, item.get('prices'))
+                and bundle_rows(store, item.get('summary'))
+            )
             item['collected_at'] = now_jst().isoformat()
             if item['complete']:
                 item['financial_checked_through'] = item['collected_at']
@@ -2994,15 +3055,20 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
         start=min(from_date,latest_start) if from_date is not None else latest_start
         end=now_jst().date()
         data={c:{k:bundle_rows(store,item.get(k)) for k in ('prices','summary','earnings')} for c,item in symbols.items()}
+        short_had_complete={}
         for c,item in symbols.items():
             data[c]['earnings']=observed_earnings_rows(store.get(item['earnings'])) if item.get('earnings') else []
             if item.get('short'):
                 try:
                     sb=store.get(item['short'])
-                    data[c]['short']=list(sb.get('rows',[])) if isinstance(sb,dict) and sb.get('status')=='complete' else []
+                    st=sb.get('status') if isinstance(sb,dict) else None
+                    short_had_complete[c]=(st=='complete')
+                    data[c]['short']=list(sb.get('rows',[])) if st in ('complete','partial_daily_only') else []
                 except (DataError,OSError,ValueError):
+                    short_had_complete[c]=False
                     data[c]['short']=[]
             else:
+                short_had_complete[c]=False
                 data[c]['short']=[]
         sessions=trading_sessions(bundle_rows(store,snap['globals']['calendar']))
         if t < fallback and symbols:raise CollectionError('update_price_date_would_move_backwards')
@@ -3020,12 +3086,15 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
                 if blob.get('status')!='complete':raise CollectionError('daily_update_not_complete:'+ep)
                 raw_update_refs.append(store.put(blob))
                 update_rows=observed_earnings_rows(blob) if kind=='earnings' else blob['rows']
+                grouped: dict[str, list[dict]] = {}
                 for raw in update_rows:
-                    c=allowed.get(str(raw.get('Code') or ''))
+                    c=allowed.get(str(raw.get('Code') or '').strip().upper())
                     if c in data:
-                        data[c][kind]=merge_daily_rows(data[c][kind],[raw],kind)
+                        grouped.setdefault(c, []).append(raw)
                         if kind=='prices' and d==t and date(raw.get('Date'))==t:
                             fresh_closes[c]=number(raw.get('C'))
+                for c, batch in grouped.items():
+                    data[c][kind]=merge_daily_rows(data[c][kind], batch, kind)
             # Optional daily refresh of institutional short-sale reports so cached
             # short observations never stagnate after initial collection.
             if d<=t and pd.Timestamp(d) in sessions:
@@ -3034,10 +3103,13 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
                     if sblob.get('status')=='complete':
                         short_updated_any=True
                         raw_update_refs.append(store.put(sblob))
+                        sgrouped: dict[str, list[dict]] = {}
                         for raw in sblob['rows']:
-                            c=allowed.get(str(raw.get('Code') or ''))
+                            c=allowed.get(str(raw.get('Code') or '').strip().upper())
                             if c in data:
-                                data[c]['short']=merge_daily_rows(data[c]['short'],[raw],'short')
+                                sgrouped.setdefault(c, []).append(raw)
+                        for c, batch in sgrouped.items():
+                            data[c]['short']=merge_daily_rows(data[c]['short'], batch, 'short')
                 except (AuthError, CollectionError, KeyError, AssertionError) as exc:
                     if isinstance(exc, AuthError) and '401' in str(exc):
                         raise
@@ -3057,8 +3129,11 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
                     'provenance':'prior_full_history_plus_complete_date_updates','parent_ref':symbols[c].get(kind),
                     'update_raw_refs':raw_update_refs})
             if short_updated_any:
-                snap['symbols'][c]['short']=store.put({'status':'complete','rows':content['short'],'collected_at':observed,
-                    'provenance':'prior_short_history_plus_complete_date_updates','parent_ref':symbols[c].get('short'),
+                short_status='complete' if short_had_complete.get(c) else 'partial_daily_only'
+                short_prov=('prior_short_history_plus_complete_date_updates'
+                            if short_had_complete.get(c) else 'daily_updates_only_without_initial_90d_history')
+                snap['symbols'][c]['short']=store.put({'status':short_status,'rows':content['short'],'collected_at':observed,
+                    'provenance':short_prov,'parent_ref':symbols[c].get('short'),
                     'update_raw_refs':raw_update_refs})
             snap['symbols'][c].update(checked_price_date=str(t),collected_at=observed,
                                      financial_checked_through=observed,earnings_checked_through=observed)
@@ -3202,13 +3277,13 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
     r.update(valuation(r['market_cap'],hist,r,current.get('currency')=='JPY'))
     # Extended valuation & cash-flow yield indicators (zero additional API calls)
     mcap_ok = r.get('market_cap') if current.get('currency') == 'JPY' else None
+    eq_basis = current.get('shareholders_equity') if current.get('shareholders_equity') is not None else current.get('net_assets')
     if r.get('valuation_pbr') is not None and r['valuation_pbr'] > 0:
         r['pbr'] = r['valuation_pbr']; r['pbr_source'] = 'jquants_valuation'
     else:
-        eq_basis = current.get('shareholders_equity') if current.get('shareholders_equity') is not None else current.get('net_assets')
         r['pbr'] = div(mcap_ok, eq_basis)
         r['pbr_source'] = 'market_cap_over_equity_proxy' if r['pbr'] is not None else 'unavailable'
-    r['roe'] = r.get('valuation_roe') if r.get('valuation_roe') is not None else div(current.get('net_income'), current.get('shareholders_equity') or current.get('net_assets'))
+    r['roe'] = r.get('valuation_roe') if r.get('valuation_roe') is not None else div(current.get('net_income'), eq_basis)
     r['fwd_roe'] = r.get('valuation_fwd_roe')
     cfo_cur, cfi_cur = number(current.get('operating_cash_flow')), number(current.get('investing_cash_flow'))
     r['free_cash_flow'] = (cfo_cur + cfi_cur) if (cfo_cur is not None and cfi_cur is not None) else None
@@ -3219,14 +3294,23 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
     cash_cur, ta_cur, eq_cur = number(current.get('cash_and_equivalents')), number(current.get('total_assets')), number(current.get('net_assets'))
     r['net_cash_proxy'] = (cash_cur - (ta_cur - eq_cur)) if all(x is not None for x in (cash_cur, ta_cur, eq_cur)) else None
     r['net_cash_to_mcap_proxy'] = div(r['net_cash_proxy'], mcap_ok)
-    r['forward_dividend_yield'] = div(r.get('forecast_dividend_per_share'), r.get('price')) if (r.get('forecast_dividend_per_share') is not None and r['forecast_dividend_per_share'] >= 0) else None
+    fdiv_cur = r.get('forecast_dividend_per_share')
+    fdiv_factor, _ = share_factor(frame, current.get('period_end'), asof) if current.get('period_end') else (None, 'missing')
+    if (fdiv_cur is not None and fdiv_cur >= 0 and r.get('guidance_status') == 'valid'
+            and current.get('currency') == 'JPY' and fdiv_factor == 1.0):
+        r['forward_dividend_yield'] = div(fdiv_cur, r.get('price'))
+        r['forward_dividend_yield_basis'] = 'verified_event_free' if r['forward_dividend_yield'] is not None else 'unavailable'
+    else:
+        r['forward_dividend_yield'] = None
+        r['forward_dividend_yield_basis'] = ('corporate_action_or_basis_unverified'
+                                             if fdiv_cur is not None and fdiv_cur >= 0 else 'unavailable')
     if r['per'] is None:
         r['per_selected_basis'] = 'unavailable'
     elif r['per_actual'] == r['per_forward']:
         r['per_selected_basis'] = 'both'
     else:
         r['per_selected_basis'] = 'actual' if r['per'] == r['per_actual'] else 'forecast'
-    r.update(earnings_quality(hist,r['market_cap']));r.update(shareholder_quality(hist))
+    r.update(earnings_quality(hist,mcap_ok));r.update(shareholder_quality(hist))
     r.update(peg_quality(r.get('reference_peg'),r.get('eps_proxy_endshares_yoy_pct'),
                         r.get('forecast_net_income') is not None,r['earnings_quality_flag']=='watch'))
     r['sales_cagr']=None
@@ -3250,8 +3334,14 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
     r.update(margin_diagnostic(margin_bundle,cutoff,expected_code=m['api_code'],
                               price_asof_date=asof,calendar_rows=calendar_rows,
                               price_rows=raw_price_rows))
-    short=store.get(item['short']) if item.get('short') else {}
-    visible_shorts=[x for x in short.get('rows',[]) if published_at(x) is not None and published_at(x)<=cutoff]
+    try:
+        short=store.get(item['short']) if item.get('short') else {}
+        if not isinstance(short, dict):
+            short={'status':'cache_invalid','rows':[]}
+    except (DataError,OSError,ValueError):
+        short={'status':'cache_invalid','rows':[]}
+    short_rows=short.get('rows',[]) if short.get('status') in ('complete','partial_daily_only') else []
+    visible_shorts=[x for x in short_rows if published_at(x) is not None and published_at(x)<=cutoff]
     # Aggregate latest observed reportable position per (SSName, FundName) holder
     latest_by_holder={}
     for x in visible_shorts:
@@ -3318,6 +3408,7 @@ def attach_registration(records: list[dict], store: Store, snap: dict, cfg: Conf
     reference_date = prior_sessions[-1].date() if len(prior_sessions) else None
     context['registration_margin_comparison_date'] = str(reference_date) if reference_date else None
     mode = 'explicit_margin_snapshot' if selected is not None else 'normal_snapshot'
+    selected_codes_set = set(selected['selected_codes']) if selected is not None else set()
     for row in records:
         code = row['code']
         item = snap.get('symbols', {}).get(code, {})
@@ -3333,7 +3424,7 @@ def attach_registration(records: list[dict], store: Store, snap: dict, cfg: Conf
             reference = selected_item.get('margin_ref')
             attempt = selected_item.get('last_attempt_status', 'not_collected')
             blob = jq_margin_workflow._read_optional_bundle(sys.modules[__name__], store, reference)
-            if code not in selected['selected_codes']:
+            if code not in selected_codes_set:
                 blob = {'status':'not_selected','rows':[]}
             elif target.get('api_code') != row.get('api_code'):
                 blob = {'status':'code_mismatch','rows':[]}
@@ -3440,7 +3531,9 @@ def score_snapshot(store: Store, snap: dict, cfg: Config, asof: Optional[dt.date
     regime=market_regime(topix,sessions,t)
     if regime['market_regime']=='unknown':global_issues.append('topix_required')
     valuation_rows=None
-    if 'valuation' in globals:
+    snap_asof=date(snap.get('price_asof_date'))
+    historical_replay=bool(asof is not None and snap_asof is not None and t<snap_asof)
+    if globals.get('valuation') and not historical_replay:
         valuation_rows=valuation_index(bundle_rows(store,globals['valuation']),t,master)
     records=[]
     for idx,m in enumerate(master,1):
@@ -3449,7 +3542,7 @@ def score_snapshot(store: Store, snap: dict, cfg: Config, asof: Optional[dt.date
         try:r,hist=analyze_symbol(m,item,store,sessions,t,information,regime,cfg,next_trade,global_issues,
                                 calendar_rows=calrows,valuation_rows=valuation_rows)
         except DataError as e:
-            r={**m,**regime,'common_issues':[str(e)],'financial_issues':[],'light_issues':[],
+            r={**m,**regime,'common_issues':list(global_issues)+[str(e)],'financial_issues':[],'light_issues':[],
                'benchmark_input_valid':False,'annual_comparable':None,'critical_missing_count':None,
                'liquidity_ok':None,'market_cap':None,'market_cap_ok':None,'op_income_stable':None,
                'ma200_state':'ma200_unknown','summary_quality_score':0,'summary_quality_available':0,
@@ -3576,7 +3669,7 @@ def write_run(records: list[dict], benchmarks: dict, meta: dict, output: Path,
               top: int=10, run_id: Optional[str]=None,
               publication_check: Optional[Callable[[],None]]=None) -> Path:
     run_id=run_id or new_id('r_')
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+',run_id):raise DataError('invalid_run_id')
+    if not _valid_identifier(run_id):raise DataError('invalid_run_id')
     rows=copy.deepcopy(records);meta=copy.deepcopy(meta);meta['run_id']=run_id
     meta['generated_at']=now_jst().isoformat()
     source=Path(__file__)
@@ -3630,24 +3723,28 @@ def write_run(records: list[dict], benchmarks: dict, meta: dict, output: Path,
         meta['outputs']={p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(stage.iterdir())}
         atomic_json(stage/'run_manifest.json',meta)
         if publication_check is not None:publication_check()
-        os.replace(stage,final)
+        _replace_with_retry(stage,final)
         # Complete history is immutable; publish display and then its pointer.
         latest_parent=output/'reports';latest_parent.mkdir(parents=True,exist_ok=True)
         temp_latest=latest_parent/('.latest_'+run_id)
         shutil.copytree(final,temp_latest)
-        if publication_check is not None:publication_check()
-        latest=latest_parent/'latest';previous=latest_parent/('.previous_'+run_id)
-        if latest.exists():os.replace(latest,previous)
         try:
-            os.replace(temp_latest,latest)
-            atomic_json(output/'latest_run.json',{'run_id':run_id,'history_path':str(final.resolve())})
-        except BaseException:
-            if latest.exists() and not temp_latest.exists():os.replace(latest,temp_latest)
-            if previous.exists() and not latest.exists():os.replace(previous,latest)
-            raise
-        if previous.exists():
-            try:shutil.rmtree(previous) # display copy only; never history
-            except OSError:LOG.warning('Old display copy retained: %s',previous)
+            if publication_check is not None:publication_check()
+            latest=latest_parent/'latest';previous=latest_parent/('.previous_'+run_id)
+            if latest.exists():_replace_with_retry(latest,previous)
+            try:
+                _replace_with_retry(temp_latest,latest)
+                atomic_json(output/'latest_run.json',{'run_id':run_id,'history_path':str(final.resolve())})
+            except BaseException:
+                if latest.exists() and not temp_latest.exists():_replace_with_retry(latest,temp_latest)
+                if previous.exists() and not latest.exists():_replace_with_retry(previous,latest)
+                raise
+            if previous.exists():
+                try:shutil.rmtree(previous) # display copy only; never history
+                except OSError:LOG.warning('Old display copy retained: %s',previous)
+        finally:
+            if temp_latest.exists():
+                shutil.rmtree(temp_latest, ignore_errors=True)
         return final
     except BaseException:
         if stage.exists():atomic_json(stage/'run_manifest.json',{**meta,'run_status':'incomplete'})
@@ -3700,7 +3797,7 @@ def single_from_run(code: str, output: Path, run_id: Optional[str]=None) -> dict
         pointer=output/'latest_run.json'
         if not pointer.exists():raise DataError('先に analyze を実行してください。単独で業種順位は再計算しません')
         run_id=json.loads(pointer.read_text('utf-8'))['run_id']
-    if not re.fullmatch(r'[A-Za-z0-9_.-]+',run_id):raise DataError('invalid_run_id')
+    if not _valid_identifier(run_id):raise DataError('invalid_run_id')
     root=output/'history'/run_id
     manifest=json.loads((root/'run_manifest.json').read_text('utf-8'))
     data=(root/'screening_results.json').read_bytes()
@@ -4094,7 +4191,7 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
         client = Client(key, cfg, store)
         try:
             if phase == 'margin_refresh':
-                codes = args.codes.split(',') if args.codes else [args.code] if args.code else None
+                codes = [c.strip() for c in args.codes.split(',') if c.strip()] if args.codes else [args.code] if args.code else None
                 reset = args.reset_pending
                 batches = 0
                 limit = 1 if args.once else args.max_batches
@@ -4128,12 +4225,13 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
                 print_collection_status(store, compact=False)
                 return 0
 
-            codes = args.codes.split(',') if args.codes else [args.code] if args.code else None
+            codes = [c.strip() for c in args.codes.split(',') if c.strip()] if args.codes else [args.code] if args.code else None
             force = args.force_refresh or args.force_full or args.force
             if phase == 'collect_all':
                 first = True
                 batches = 0
                 remaining: Optional[list[str]] = None
+                all_terminal: set[str] = set()
                 reset = args.reset_pending
                 refresh_days = args.refresh_days
                 limit = 1 if args.once else args.max_batches
@@ -4155,6 +4253,8 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
                     reset = False
                     batches += 1
                     first = False
+                    all_terminal.update(snap.get('terminal_failed_codes') or [])
+                    all_terminal.difference_update(snap.get('completed_codes') or [])
                     remaining = list(snap.get('pending_codes') or [])
                     request = snap.get('collection_request') or {}
                     force = bool(request.get('force', force))
@@ -4167,7 +4267,7 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
                         '/ 次=%s / 要確認失敗=%s / 経過=%.0f秒 / snapshot=%s',
                         batches, snap.get('attempted_count', 0), snap.get('batch_success_count', 0),
                         snap.get('batch_incomplete_count', 0), complete, total, pct, len(remaining),
-                        len(snap.get('terminal_failed_codes') or []), time.monotonic()-job_started,
+                        len(all_terminal), time.monotonic()-job_started,
                         snap.get('snapshot_id'),
                     )
                     if snap.get('errors'):
@@ -4186,14 +4286,13 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
                     else:
                         LOG.info('[継続] 次の内部チェックポイントへ進みます（Ctrl+Cで中断可）')
 
-                terminal = list(snap.get('terminal_failed_codes') or [])
-                if terminal:
+                if all_terminal:
                     LOG.warning('[収集完了・要確認] %s銘柄は最大再試行回数に到達しました。%sを確認してください',
-                                len(terminal), _collection_failure_path(store))
-                else:
+                                len(all_terminal), _collection_failure_path(store))
+                elif not remaining:
                     LOG.info('[全銘柄収集完了] 対象キューは空になりました')
                 print_collection_status(store, compact=False)
-                return 0
+                return 2 if (all_terminal or remaining) else 0
 
             snap = collect(
                 client, checkpoint_size, force, codes, args.refresh_days, asof,

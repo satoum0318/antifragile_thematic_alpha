@@ -2,9 +2,9 @@
 
 **仕様ID `JQ-STD-CORRECTED-1.2`**
 **作成日：2026-09-11（日本時間）**  
-**改訂日 2026-11-30（日本時間）／コード版 `1.5.0`**
+**改訂日 2026-12-03（日本時間）／コード版 `1.5.1`**
 **対象：`JQuamtsScreeningBot.py`／J-Quants API V2／Standardプラン・追加アドオンなし**  
-**状態 基礎データ計算・旧方式比較の実装仕様。第0.7節にv1.5.0の改訂範囲を記録。投資成績の検証は継続中。**
+**状態 基礎データ計算・旧方式比較の実装仕様。第0.7節にv1.5.0の改訂範囲、第0.8節にv1.5.1のバグ修正履歴を記録。投資成績の検証は継続中。**
 
 > 目的は、**仕手株的な一時急騰ではなく、財務の裏づけがある割安株の上昇転換を捉え、その後の持続的上昇と残存上昇余地を評価すること**である。
 > 本版では、既存戦略を土台に、誤計算・不整合・Standardプランに不適合な扱いを修正する。上昇余地と持続性の新指標は、まず診断・検証用として扱う。改善後の収益性は保証しない。
@@ -15,7 +15,7 @@
 
 ### 0.1 正本と実装の関係
 
-本書は基礎データ計算と旧方式比較の仕様を定める。現在のA・B登録候補には [A・B実装仕様](JQuants_Universe_AB_Implementation.md) の `JQ-UNIVERSE-AB-1.2-rc2` を適用する。初版時の修正提案と比較資料は、それぞれの節に記載した適用範囲で参照する。
+本書は基礎データ計算と旧方式比較の仕様を定める。現在のA・B登録候補には [A・B実装仕様](JQuants_Universe_AB_Implementation.md) の `JQ-UNIVERSE-AB-2.0` を適用する。初版時の修正提案と比較資料は、それぞれの節に記載した適用範囲で参照する。
 
 - **初版の比較元**は出典 `[S1]` のコード。修正前の事実確認・比較に用いる。
 - **現行の基礎データ仕様**は本書の第0.5・0.6節を含む改訂内容。実装コード・検証結果・版を実行記録へ保存する。
@@ -88,6 +88,18 @@
 - `technicals()` に `ma_50`・`distance_from_ma50`・`atr_14_pct`・`sma50_200_long_2d`・`sma50_exit_2d` を追加する。
 - `collect_globals()` のカレンダー取得先読みを `+150日` へ拡大し、`update_daily()` に `/markets/short-sale-report` の日次更新を組み込み、報告主体別最新残高の観測合計（`short_report_observed_ratio_sum`）を算出する。
 - `Store` の2文字シャーディング保存（旧フラット形式自動フォールバック互換）と `--phase cache-gc`、`write_run()` の重複CSV削減を実装する。
+
+### 0.8 2026-12-03のバグ修正（コード版 `1.5.1`）
+
+実キャッシュ（3,689銘柄）および全モジュールのコード監査により判明した以下の不具合を修正した。
+- `earnings_context()` の `ambiguous` 判定をストリーム別最新公表時点のみに限定し、過去の重複公表が最新決算予定と `earnings_blackout` 保護を永久に阻害する不具合を解消した。
+- `summary_quality()`（Q6）および `valuation()`（`eps_proxy_endshares_yoy_pct`）で、当期・前期の双方が `treasury_excluded` である場合のみ自己株控除後株数を用い、片方欠損時は両期を発行済株式数（`shares_adjusted`）へ揃えて比較するよう修正した。
+- `collect()` の `complete` 判定へ `not required_errors` と `earnings` 存在確認を追加し、決算予定取得失敗時に誤って完了扱いになる不具合を修正した。
+- `earnings_quality()` の過去営業利益率系列を連続比較可能期間（`consecutive(history, span)`）に限定し、非連続4〜5期目の混入・欠測落ちと外貨時価総額の混用を修正した。
+- `forward_dividend_yield` に `guidance_status == 'valid'`・JPY通貨確認・期末以降非分割（`share_factor == 1.0`）を必須化し、分割前予想DPS÷分割後株価による過大計算を防止した。
+- `guidance_publication()` / `guidance()` で同時刻の異四半期訂正短信は最新四半期を採用し、遅着の旧四半期訂正による先祖返り、`ambiguous`/`missing` 時の営業利益予想等の値漏れ、前回 `missing` のみの `previous_guidance_disclosed` 残留を修正した。
+- `analyze_symbol()` の `short` キャッシュ読込へ例外保護を追加し、`update_daily()` では初期90日履歴のない銘柄を `status='partial_daily_only'` として区別しつつ銘柄単位のバッチマージへ最適化した。
+- `Config.load()` の必須整数項目 `null` 拒否、`score_snapshot()` の過去 `--asof` リプレイ対応と `global_issues` 引き継ぎ、`published_at()` の空白時刻処理、IDのパストラバーサル（`..`/`.`）拒否、`write_run()` の Windows ディレクトリ置換リトライと一時ディレクトリ掃除、`collect_all` の全バッチ累積失敗集計・終了コード `2` 返却を修正した。
 
 ## 1. 実行対象・成果物
 

@@ -30,6 +30,8 @@ LABELS = {
     "below_sma50_2d_external_bot_exit": "2営業日連続SMA50割れ（外部Bot日足EXIT相当・要注意）",
     "high_intraday_stop_risk_atr": "日次ATR14>=5%（場中ストップ耐性に注意）",
     "high_volatility_risk_off_wait": "市場risk_off時の超高ボラ保留",
+    "market_risk_off": "市場レジーム：risk_off（下落警戒）",
+    "forward_np_decline_offset_by_op_growth": "予想純利益は減益だが予想営業利益は増益（特損・税影響を確認）",
     "consolidation_scope_changed_review": "連結範囲・子会社異動あり（M&A等の比較影響を確認）",
     "ma_asset_expansion_watch": "連結範囲変更に伴う総資産大幅増（非オーガニック成長を確認）",
     "high_margin_ps_relief_applied": "高営業利益率・妥当PERによるPS上限緩和を適用",
@@ -218,6 +220,18 @@ def _table(lines: list[str], headers: list[str], rows: list[list]) -> None:
     lines.append("")
 
 
+def _eval_per_and_basis(record: dict) -> tuple[Any, str]:
+    """Use the route-evaluated PER (forward-first in v1.5+) when present, else legacy PER."""
+    if "registration_eval_per" in record:
+        val = record.get("registration_eval_per")
+        raw_basis = record.get("registration_eval_per_basis")
+    else:
+        val = record.get("per")
+        raw_basis = record.get("per_selected_basis")
+    basis = {"actual": "実績利益", "forecast": "予想利益", "both": "実績・予想同額"}.get(raw_basis, "未評価")
+    return val, basis
+
+
 def _financial_table(lines: list[str], candidates: list[dict]) -> None:
     rows = []
     for record in candidates:
@@ -232,8 +246,7 @@ def _financial_table(lines: list[str], candidates: list[dict]) -> None:
         revision = _percent(record.get("forecast_revision_rate"), fraction=True)
         if record.get("previous_guidance_disclosed"):
             revision += "（前回 " + str(record["previous_guidance_disclosed"]) + "）"
-        basis = {"actual": "実績利益", "forecast": "予想利益", "both": "実績・予想同額"}.get(
-            record.get("per_selected_basis"), "未評価")
+        eval_per, basis = _eval_per_and_basis(record)
         cap_source = {"jquants_valuation_treasury_excluded": "valuation・自己株控除後",
                       "jquants_daily": "日足時価総額", "disclosed_shares_proxy": "開示株数から推計"}.get(
             record.get("market_cap_source"), "未評価")
@@ -242,7 +255,7 @@ def _financial_table(lines: list[str], candidates: list[dict]) -> None:
                      _percent(record.get("forward_op_change"), fraction=True), revision,
                      f"実績 {annual}期 {_fmt(record.get('per_actual'))} / 予想 {target}期 {_fmt(record.get('per_forward'))}",
                      f"{_fmt(record.get('pbr'))} / {_percent(record.get('roe'), fraction=True)} / {_percent(record.get('fcf_yield'), fraction=True)}",
-                     f"{_fmt(record.get('per'))}（{basis}、{cap_source}）"])
+                     f"{_fmt(eval_per)}（{basis}、{cap_source}）"])
     _table(lines, ["コード", "通期営業利益・前年比（採点）", "直近累計営業利益・前年同期比（参考）",
                    "会社予想純利益・前期実績比（採点）", "会社予想営業利益・前期比", "同一年度の前回公表予想比",
                    "実績・会社予想PER（倍）", "PBR / ROE / FCF利回り", "採点用PER（倍）・時価総額基準"], rows)
@@ -339,8 +352,9 @@ def _reference_report(lines: list[str], candidates: list[dict], total: int, limi
     _financial_table(lines, candidates)
     _credit_table(lines, candidates, meta.get("price_asof_date"))
     for record in candidates:
+        eval_per, _ = _eval_per_and_basis(record)
         lines += [f"- **{_escape(record.get('code'))} {_escape(record.get('name'))}**："
-                  f"財務品質 {_escape(record.get('summary_quality_score'))}/7、PS {_fmt(record.get('ps'))}、PER {_fmt(record.get('per'))}。"
+                  f"財務品質 {_escape(record.get('summary_quality_score'))}/7、PS {_fmt(record.get('ps'))}、PER {_fmt(eval_per)}。"
                   f"63営業日騰落率 {_percent(record.get('return_63d'), fraction=True)}、"
                   f"TOPIX相対 {_percent(record.get('return_rel_topix_63d'), fraction=True)}、"
                   f"売買代金の持続性 {_fmt(record.get('turnover_persistence'))}。",
@@ -403,11 +417,13 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
         overview = []
         for index, record in enumerate(candidates, 1):
             old = "旧適格" if record.get("eligible_new_entry") is True else "旧非適格" if record.get("eligible_new_entry") is False else "旧未評価"
+            eval_per, _ = _eval_per_and_basis(record)
+            lane_price_state = record.get(f"registration_{lane}_price_state") or record.get("registration_price_state")
             overview.append([
                 record.get(f"registration_{lane}_rank") or index, record.get("code"), record.get("name"),
                 _fmt(record.get(f"registration_{lane}_score")), _growth(record, lane),
-                _fmt(record.get("ps")) + " / " + _fmt(record.get("per")),
-                _label(record.get("registration_price_state")), _label(record.get("registration_supply_state")),
+                _fmt(record.get("ps")) + " / " + _fmt(eval_per),
+                _label(lane_price_state), _label(record.get("registration_supply_state")),
                 old + " / 点 " + _fmt(record.get("recommendation_score")) + " / " + _label(record.get("candidate_lane")),
             ])
         _table(lines, ["順位", "コード", "銘柄", "登録候補点", "成長根拠", "PS / 採点用PER", "価格局面", "信用需給", "旧方式との比較"], overview)
@@ -417,7 +433,9 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
         lines += ["### 採用根拠と懸念点", ""]
         for record in candidates:
             warnings = []
-            for field in (f"registration_{lane}_warnings", "registration_supply_reasons", "registration_supply_warnings", "registration_price_warnings"):
+            price_warn_field = (f"registration_{lane}_price_warnings"
+                                if f"registration_{lane}_price_warnings" in record else "registration_price_warnings")
+            for field in (f"registration_{lane}_warnings", "registration_supply_reasons", "registration_supply_warnings", price_warn_field):
                 warnings.extend(str(item) for item in _items(record.get(field)))
             warnings = list(dict.fromkeys(warnings))
             components = record.get(f"registration_{lane}_components") or {}
