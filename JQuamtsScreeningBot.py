@@ -50,9 +50,9 @@ import jq_universe_report
 import jq_screening_workflow
 import jq_screening_ui
 
-LOGIC_VERSION = 'JQ-STD-CORRECTED-1.2'
+LOGIC_VERSION = 'JQ-STD-CORRECTED-1.3'
 REGISTRATION_LOGIC_VERSION = jq_universe.UNIVERSE_LOGIC_VERSION
-CODE_VERSION = '1.5.1'
+CODE_VERSION = '1.6.0'
 CACHE_SCHEMA = 'jq-standard-raw-v1'
 JST = dt.timezone(dt.timedelta(hours=9))
 BASE_URL = 'https://api.jquants.com/v2'
@@ -770,11 +770,23 @@ def market_regime(rows: list[dict], sessions: pd.DatetimeIndex, asof: dt.date) -
     if not complete_window(s,200) or (s.tail(200)<=0).any():
         return o
     p,ma = float(s.iloc[-1]),float(s.iloc[-200:].mean())
+    m50 = float(s.iloc[-50:].mean())
     m25=s.rolling(25).mean()
     slope=float(m25.iloc[-1]/m25.iloc[-21]-1.)
-    d=p/ma-1
-    rg='risk_on' if p>ma and d>=.02 and slope>=-.005 else 'risk_off' if p<ma and (d<=-.03 or slope<-.01) else 'neutral'
-    o.update(market_regime=rg,regime_d200=d,regime_slope25=slope,
+    d=p/ma-1.
+    d50=p/m50-1.
+    ret21=growth(s.iloc[-1],s.iloc[-22])
+    risk_off = (
+        (p<ma and (d<=-.03 or slope<-.01))
+        # Anti-chattering hysteresis near MA200 while 25-day trend remains steeply down
+        or (d<.02 and slope<=-.025)
+        # Early selloff detection when breaking below MA50 with sharp momentum deterioration
+        or (p<m50 and (slope<=-.03 or (ret21 is not None and ret21<=-.06)))
+    )
+    rg=('risk_on' if (not risk_off and p>ma and d>=.02 and slope>=-.005)
+        else 'risk_off' if risk_off else 'neutral')
+    o.update(market_regime=rg,regime_d200=d,regime_d50=d50,regime_slope25=slope,
+             return_topix_21d=ret21,
              return_topix_63d=growth(s.iloc[-1],s.iloc[-64]) if complete_window(s,64) else None)
     return o
 

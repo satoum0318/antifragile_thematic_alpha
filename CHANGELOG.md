@@ -1,5 +1,25 @@
 # Changelog
 
+## 1.6.0 — 2026-12-11
+
+コード版 `1.6.0`、登録候補ロジック `JQ-UNIVERSE-AB-2.1`、基礎データロジック `JQ-STD-CORRECTED-1.3`。2026年9〜12月の実運用20基準日バックテストおよび12月MSQ通過・先物下落局面の監査に基づき、下落相場（`risk_off`）での選定精度と防御力を強化。
+
+### 市場レジーム・基礎データ（`JQ-STD-CORRECTED-1.3`）
+- **`market_regime()` のチャタリング防止と急落初動検知（`JQuamtsScreeningBot.py`）**: MA200近傍で25日線が大きく下向き（`d200 < +2%` かつ `slope25 <= -2.5%`）の間は1日の一時反発で `risk_off` を解除しないヒステリシスを追加（実データ：12/02〜12/03のダマシ解除を解消）。併せてMA50割れかつ急落初動（`slope25 <= -3%` または `return_topix_21d <= -6%`）を早期 `risk_off` 検知し、`regime_d50`・`return_topix_21d` を診断列に追加。
+
+### A・B登録候補・下落相場防御（`JQ-UNIVERSE-AB-2.1`）
+- **会社予想の特別利益歪み（`FNP/FOP` 異常）の自動補正（`jq_universe.py`）**: `forecast_net_income / forecast_operating_income > 1.15` かつ「予想純利益成長率 − 予想営業利益成長率 > 30pt」または「実績PER / 予想PER > 1.5」を満たす一過性特別利益偏重銘柄（例：`7239 タチエス`、`2501 サッポロ`、`6875 メガチップス`）を検出。恒常的な持分法投資利益企業（海運・商社等）を誤爆せず、特益歪み銘柄のみ `eval_per` を実績/保守PERへ、予想成長率を本業 `forward_op_change` へ補正し `forecast_special_profit_distortion` を警告表示。
+- **`risk_off` 時の外部Bot整合（`sma50_exit_2d` 保留）**: `market_regime == "risk_off"` 下で `sma50_exit_2d == True`（2営業日連続SMA50割れ＝外部TradingBotの日足EXIT状態）の銘柄をA・B両枠で自動保留（`sma50_exit_2d_risk_off_wait`）。実データ検証で 12/04→12/08 に `-10.12%` 下落した `2782 セリア` や 12/03 の `6258 平田機工`（`-3.84%`）の被弾を回避。
+- **`risk_off` 時のB枠防御・A枠バリュエーション/機関空売り防御**:
+  - **B枠**: `risk_off` 時に予想PER > 40倍（`b_high_valuation_risk_off_wait`）、MA200上方乖離 > 15%（過熱許容帯の通常30%→15%引き締め）、高ボラ（ATR > 5.5% / 年率ボラ > 65%）を保留。さらに `risk_off` 時は下落局面でマイナスIC（売り崩し圧力）となる機関空売りの需給加点を停止し、3%以上で `high_institutional_short_in_risk_off` を警告。
+  - **A枠**: 機関空売り3%以上で警告（`high_institutional_short_observed`）、`risk_off` 時は機関空売り5%以上（`high_institutional_short_risk_off_wait`、例：`6877` 6.0%）、予想PER > 20倍（`a_high_valuation_risk_off_wait`）、業種比PS > 2.5倍（`sector_valuation_rich_risk_off_wait`）を保留、負のFCFに `negative_fcf_in_risk_off` を警告。
+- **レポート改善（`jq_universe_report.py`）**: 全新規理由・警告の日本語ラベルを追加し、優待クロス疑い銘柄の信用テーブルに制度信用売残/20日出来高比（`（制度売 ...）`）を併記。
+
+### 検証・高速化
+- **`backtest_ic.py` の共有価格キャッシュ導入**: 複数スナップショット分析時に同一価格スナップショットの銘柄価格をメモリ共有（`price_cache`）し、ディスク再読込を削減。
+- **実データ再シミュレーション（12/03・12/04・12/08）**: 12/03→12/08（TOPIX `-2.31%`）のA Top10平均リターンが `-2.32%` → **`-1.86%`**、12/04→12/08（TOPIX `-0.59%`）が `-1.75%`（最悪 `-10.12%`）→ **`-0.47%`**（最悪 `-3.45%`）へ改善。B枠は `risk_off` 中の勝率0%被弾を自動停止（`0件`）。
+- **オフライン回帰テスト**: **394件全件合格**（既存388件＋v1.6.0新規6件）。
+
 ## 1.5.1 — 2026-12-03
 
 コード版 `1.5.1`（登録候補ロジック `JQ-UNIVERSE-AB-2.0`、基礎データロジック `JQ-STD-CORRECTED-1.2`）。全コード・実キャッシュ（3,689銘柄）・最新実行結果（`r_20261201_130020_889457_2f5495`）の精密監査で検出したバグを修正。

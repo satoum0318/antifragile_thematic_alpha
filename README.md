@@ -2,8 +2,8 @@
 
 J-Quants APIを使用した投資銘柄スクリーニングシステム
 
-コード版 `1.5.1`。通常メニューの「1」でデータ更新からA・B候補の出力まで実行します。
-登録候補ロジックは `JQ-UNIVERSE-AB-2.0`。基礎データ計算と旧方式比較は `JQ-STD-CORRECTED-1.2` で識別します。
+コード版 `1.6.0`。通常メニューの「1」でデータ更新からA・B候補の出力まで実行します。
+登録候補ロジックは `JQ-UNIVERSE-AB-2.1`。基礎データ計算と旧方式比較は `JQ-STD-CORRECTED-1.3` で識別します。
 [v1.5.0 監査・改善レポート（HTML）](docs/Screening_Audit_and_Upgrade_Report_v1.5.0.html) /
 [A・Bの条件・初期値・操作](docs/JQuants_Universe_AB_Implementation.md) /
 [A・B導入前のrc2版へ復元](archive/jquants-1.1.0-rc2-before-ab-20260930/README.md) /
@@ -106,6 +106,19 @@ Bの正式な適格判定では、有効な20営業日の売残変化を優先�
 
 1.5.1では、実キャッシュ（3,689銘柄）および全モジュールの精密監査で検出したバグを修正しました。主な修正は、(1) `earnings_context()` で過去の重複公表が最新決算予定を永久にブロックするバグを解消しブラックアウト保護を復旧、(2) `Q6`・`eps_proxy` で当期・前期の自己株控除基準を統一、(3) `collect()` で決算予定取得失敗時に `complete=True` になる不具合を修正、(4) B枠の優待クロス検出時に制度信用変化が欠測なら総売残変化へ戻らないよう厳格化、(5) レポートの「採点用PER」・B枠「価格局面」を実判定（`registration_eval_per`・B枠過熱許容帯）と一致させ `market_risk_off` の日本語ラベルを追加、(6) 信用残の `published_date` 高速差分取得が新規上場銘柄1社で全銘柄フル取得へフォールバックする欠陥・破損キャッシュ消失・衝突上書き・`screening_scope` 無視を修正、(7) `earnings_quality()` の非連続4〜5期目混入と通貨未確認、`forward_dividend_yield` の株式分割未調整、`guidance()` の同時刻異四半期訂正・`ambiguous` 値漏れ、A/B ゲートでの大幅純利益減益（-30%以下）素通りと一過性解除の `None` 通過、および `short` 例外保護・`Config.load()` 整数 `null` 拒否・過去 `--asof` リプレイ・Windows ディレクトリ置換リトライ・`runner.py --apply-gc`・`backtest_ic.py` 集計漏れを修正しています。詳細は [リリースノート（バグ修正履歴）](CHANGELOG.md) を参照してください。
 
+1.6.0では、2026年11〜12月の下落・調整相場および12月MSQ通過・先物下落を踏まえた実測バックテストに基づき、下落耐性・選定精度を強化しました（`JQ-UNIVERSE-AB-2.1` / `JQ-STD-CORRECTED-1.3`）。主な改善は、(1) `market_regime()` にMA200境界チャタリング防止（`d200 < +2%` かつ `slope25 <= -2.5%` で `risk_off` 維持）とMA50割れ急落初動検知を追加、(2) 会社予想の特別利益歪み（`FNP/FOP > 1.15` かつ実績PER/本業OP成長から大幅乖離）を検出し本業営業利益成長率・実績PER基準へ自動補正、(3) `risk_off` 時の防御をA・B両枠へ拡充（A枠：PER>20倍・業種比PS>2.5倍・機関空売り>=5%・2日連続SMA50割れを保留、負FCFに警告；B枠：PER>40倍・MA200乖離>15%・高ボラ・2日連続SMA50割れを保留し、機関空売り加点を停止）、(4) レポートの優待クロス疑い行へ制度売残/出来高比の補足表示および全新規理由の日本語ラベル追加、(5) `backtest_ic.py` の複数スナップショット共有価格キャッシュによる高速化を実装しています。詳細は [リリースノート](CHANGELOG.md) を参照してください。
+
+### 下落相場（`risk_off`）防御・機関空売り警告ルール（v1.6.0）
+
+| 対象 | 条件（既定値・`REGISTRATION_RULES` で変更可） | 動作 |
+|---|---|---|
+| 市場レジーム | `TOPIX < MA200`（`d200 <= -3%` または `slope25 < -1%`）、`d200 < +2%` かつ `slope25 <= -2.5%`、または `TOPIX < MA50` かつ急落初動（`slope25 <= -3%` / 21日 `-6%` 以下） | `risk_off` を維持・早期検知（MA200境界での1日反発チャタリング防止） |
+| 会社予想の特別利益歪み | `FNP/FOP > 1.15` かつ（予想純利益成長 − 予想営業利益成長 `> 30pt` または 実績PER / 予想PER `> 1.5`） | 評価PERを実績/保守PERへ、成長率を本業予想OPへ自動補正し警告表示 |
+| 機関空売り（A枠） | 機関空売り観測合計 `>= 3%`（常時） / `>= 5%`（`risk_off` 時） | 3%以上で警告、5%以上（`risk_off` 時）は保留 |
+| 機関空売り（B枠） | `risk_off` 時の機関空売り観測合計 `>= 3%` | 需給スコアの機関空売り加点を停止し警告表示 |
+| 外部Bot整合（A・B共通） | `risk_off` 時の `sma50_exit_2d == True`（2営業日連続SMA50割れ） | 自動保留（通常時は警告） |
+| バリュエーション・ボラ（`risk_off` 時） | A枠：PER `> 20`・業種比PS `> 2.5`・ATR `> 5.5%`・年率ボラ `> 65%`／B枠：PER `> 40`・MA200乖離 `> 15%`・ATR `> 5.5%`・年率ボラ `> 65%` | 自動保留（A枠の負FCFは警告表示） |
+
 ### コマンドラインオプション
 
 ```bash
@@ -157,8 +170,8 @@ python backtest_ic.py --master output_standard/history/<実行ID>/screening_offl
 - `jq_universe.py` / `jq_universe_report.py`: A・Bの登録候補判定と根拠レポート
 - `jq_screening_workflow.py` / `jq_screening_ui.py`: 一括更新・再開・定期再取得と通常メニュー
 - `docs/Screening_Audit_and_Upgrade_Report_v1.5.0.html`: **v1.5.0 監査・改善レポート（HTML・実データ分析と定量比較）**
-- `docs/JQuants_Universe_AB_Implementation.md`: **A・B登録候補の現行仕様**（`JQ-UNIVERSE-AB-2.0`）
-- `docs/JQuants_Standard_Screening_Logic_Master.md`: **旧方式比較・基礎データ計算の正本**（`JQ-STD-CORRECTED-1.2`）
+- `docs/JQuants_Universe_AB_Implementation.md`: **A・B登録候補の現行仕様**（`JQ-UNIVERSE-AB-2.1`）
+- `docs/JQuants_Standard_Screening_Logic_Master.md`: **旧方式比較・基礎データ計算の正本**（`JQ-STD-CORRECTED-1.3`）
 - `docs/スクリーニング仕様マニュアル.md`: 正本への案内
 - `docs/archive/スクリーニング仕様マニュアル_pre-jq-std-1.0-rc1.md`: 旧正本アーカイブ
 - `generate_detailed_report.py`: `screening_offline.csv` から任意の単銘柄詳細レポートを生成

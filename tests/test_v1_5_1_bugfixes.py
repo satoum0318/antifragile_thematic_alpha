@@ -124,8 +124,9 @@ def test_yutai_filter_does_not_leak_total_short_change_when_std_change_is_none()
 
 
 def test_report_reflects_eval_per_route_b_price_state_and_japanese_risk_off_label():
-    row = candidate(
-        market_regime="risk_off",
+    row_b = candidate(
+        code="3397",
+        market_regime="neutral",
         ma200_state="above_ma200_extended",
         above_ma200_extended=True,
         distance_from_ma200=0.22,
@@ -135,18 +136,29 @@ def test_report_reflects_eval_per_route_b_price_state_and_japanese_risk_off_labe
         per_selected_basis="actual",
         market_cap_source="jquants_valuation_treasury_excluded",
     )
-    evaluated = {**row, **jq_universe.evaluate(row)}
-    assert evaluated["registration_b_eligible"] is True
-    assert evaluated["registration_eval_per"] == pytest.approx(66.24)
-    assert evaluated["registration_eval_per_basis"] == "forecast"
-    assert evaluated["registration_b_price_state"] == "uptrend_continuation"
-    assert "price_condition:overheated_wait" not in evaluated["registration_b_price_warnings"]
+    row_a = candidate(
+        code="7419",
+        market_regime="risk_off",
+        per=10.10,
+        per_actual=10.10,
+        per_forward=7.28,
+        per_selected_basis="actual",
+        market_cap_source="jquants_valuation_treasury_excluded",
+    )
+    eval_b = {**row_b, **jq_universe.evaluate(row_b)}
+    eval_a = {**row_a, **jq_universe.evaluate(row_a)}
+    assert eval_b["registration_b_eligible"] is True
+    assert eval_b["registration_eval_per"] == pytest.approx(66.24)
+    assert eval_b["registration_eval_per_basis"] == "forecast"
+    assert eval_b["registration_b_price_state"] == "uptrend_continuation"
+    assert "price_condition:overheated_wait" not in eval_b["registration_b_price_warnings"]
+    assert eval_a["registration_a_eligible"] is True
 
     meta = {"run_id": "r_test", "run_status": "complete", "price_asof_date": "2026-11-30",
             "information_cutoff": "2026-12-01T12:00:00+09:00",
             "registration_logic_version": jq_universe.UNIVERSE_LOGIC_VERSION,
             "legacy_logic_version": bot.LOGIC_VERSION}
-    md = jq_universe_report.markdown_report([evaluated], meta, top=10)
+    md = jq_universe_report.markdown_report([eval_a, eval_b], meta, top=10)
     assert "66.24（予想利益、valuation・自己株控除後）" in md
     assert "|1.00 / 66.24|上昇継続|" in md
     assert "市場レジーム：risk_off（下落警戒）" in md

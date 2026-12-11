@@ -31,6 +31,15 @@ LABELS = {
     "high_intraday_stop_risk_atr": "日次ATR14>=5%（場中ストップ耐性に注意）",
     "high_volatility_risk_off_wait": "市場risk_off時の超高ボラ保留",
     "market_risk_off": "市場レジーム：risk_off（下落警戒）",
+    "sma50_exit_2d_risk_off_wait": "市場risk_off時の2日連続SMA50割れ（外部Bot EXIT相当・保留）",
+    "forecast_special_profit_distortion": "会社予想純利益が予想営業利益を大幅超過（特別利益偏重のため本業基準で評価）",
+    "high_institutional_short_observed": "機関投資家の空売り残高報告が高水準（3%以上・需給警戒）",
+    "high_institutional_short_risk_off_wait": "市場risk_off時の機関空売り集中（5%以上・保留）",
+    "high_institutional_short_in_risk_off": "市場risk_off時の機関空売り報告が高水準（3%以上・加点停止）",
+    "sector_valuation_rich_risk_off_wait": "市場risk_off時の業種比PS割高（2.5倍超・保留）",
+    "a_high_valuation_risk_off_wait": "市場risk_off時のA枠高PER保留（20倍超）",
+    "b_high_valuation_risk_off_wait": "市場risk_off時のB枠高PER保留（40倍超）",
+    "negative_fcf_in_risk_off": "市場risk_off時のフリーキャッシュフロー赤字（投資流出を確認）",
     "forward_np_decline_offset_by_op_growth": "予想純利益は減益だが予想営業利益は増益（特損・税影響を確認）",
     "consolidation_scope_changed_review": "連結範囲・子会社異動あり（M&A等の比較影響を確認）",
     "ma_asset_expansion_watch": "連結範囲変更に伴う総資産大幅増（非オーガニック成長を確認）",
@@ -313,10 +322,14 @@ def _credit_table(lines: list[str], candidates: list[dict], price_day: str | Non
                      f"申込から {_fmt(margin.get('margin_application_age_bd'), 0)}営業日")
         if margin.get("margin_after_price_asof") is True:
             freshness += " / 価格基準日より後の残高・判定使用不可"
+        vol_ratio = ("買 " + _metric(margin, "margin_long_to_volume_20bd", digits=2)
+                     + " / 売 " + _metric(margin, "margin_short_to_volume_20bd", digits=2))
+        supply_ev = record.get("registration_supply_evidence") or {}
+        if supply_ev.get("yutai_cross_suspected"):
+            vol_ratio += "（制度売 " + _metric(margin, "margin_std_short_to_volume_20bd", digits=2) + "）"
         rows.append([
             record.get("code"), _metric(margin, "margin_long", suffix="株"), _metric(margin, "margin_short", suffix="株"), ratio,
-            _credit_window(margin, 5), _credit_window(margin, 20),
-            "買 " + _metric(margin, "margin_long_to_volume_20bd", digits=2) + " / 売 " + _metric(margin, "margin_short_to_volume_20bd", digits=2),
+            _credit_window(margin, 5), _credit_window(margin, 20), vol_ratio,
             f"申込 {margin.get('margin_reference_date') or '未評価'} / 公表 {margin.get('margin_pub_date') or '未評価'}"
             f" / 観測 {margin.get('margin_available_at') or '未評価'} / 株価基準 {record.get('price_asof_date') or price_day or '未評価'}", freshness])
     _table(lines, ["コード", "買残", "売残", "買残 / 売残", "5営業日・残高増減と株価", "20営業日・残高増減と株価",

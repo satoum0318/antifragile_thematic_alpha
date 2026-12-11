@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, fields
 from numbers import Real
 from typing import Any, Mapping
 
-UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-2.0"
+UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-2.1"
 B_REFERENCE_LIMIT = 2
 JST = dt.timezone(dt.timedelta(hours=9))
 
@@ -61,13 +61,24 @@ class UniverseConfig:
     # Risk-off defensive guards for A (main 6-12m swing route)
     A_RISK_OFF_MAX_ATR_PCT: float = .055
     A_RISK_OFF_MAX_VOL_ANNUAL: float = .65
+    A_RISK_OFF_MAX_PER: float = 20.
+    A_RISK_OFF_MAX_PS_VS_SECTOR: float = 2.5
+    A_HIGH_INST_SHORT_WARN_RATIO: float = .03
+    A_RISK_OFF_MAX_INST_SHORT_RATIO: float = .05
+    # Forecast one-off special-profit distortion detection (FNP >> FOP)
+    MAX_FORECAST_NP_TO_OP_RATIO: float = 1.15
+    FORECAST_SPECIAL_PROFIT_EXCESS_GROWTH: float = .30
     B_MIN_SALES_CAGR: float = .10
     B_MIN_OP_GROWTH_PCT: float = 15.
     B_MIN_FORWARD_GROWTH: float = .15
     B_MAX_PS: float = 10.
     B_MAX_PER: float = 100.
-    # Momentum route allows wider MA200 extension than value-growth route A
+    # Momentum route allows wider MA200 extension than value-growth route A (tightened in risk_off)
     B_MAX_MA200_DISTANCE: float = .30
+    B_RISK_OFF_MAX_PER: float = 40.
+    B_RISK_OFF_MAX_MA200_DISTANCE: float = .15
+    B_RISK_OFF_MAX_ATR_PCT: float = .055
+    B_RISK_OFF_MAX_VOL_ANNUAL: float = .65
     MIN_QUALITY_PASSES: int = 5
     MAX_PRICE_AGE_BD: int = 3
     MAX_MARGIN_AGE_BD: int = 3
@@ -132,8 +143,13 @@ class UniverseConfig:
             raise ValueError("A_HIGH_MARGIN_MAX_PS must be at least A_MAX_PS")
         if self.A_HIGH_MARGIN_MAX_FWD_PER <= 0 or self.B_MAX_MA200_DISTANCE <= 0:
             raise ValueError("Positive high-margin PER and B MA200 distance thresholds required")
-        if self.A_RISK_OFF_MAX_ATR_PCT <= 0 or self.A_RISK_OFF_MAX_VOL_ANNUAL <= 0:
-            raise ValueError("Positive risk-off volatility thresholds required")
+        if (self.A_RISK_OFF_MAX_ATR_PCT <= 0 or self.A_RISK_OFF_MAX_VOL_ANNUAL <= 0
+                or self.A_RISK_OFF_MAX_PER <= 0 or self.A_RISK_OFF_MAX_PS_VS_SECTOR <= 0
+                or self.A_RISK_OFF_MAX_INST_SHORT_RATIO <= 0
+                or self.B_RISK_OFF_MAX_PER <= 0 or self.B_RISK_OFF_MAX_MA200_DISTANCE <= 0
+                or self.B_RISK_OFF_MAX_ATR_PCT <= 0 or self.B_RISK_OFF_MAX_VOL_ANNUAL <= 0
+                or self.MAX_FORECAST_NP_TO_OP_RATIO <= 0):
+            raise ValueError("Positive risk-off and distortion guard thresholds required")
         if self.A_HIGH_MARGIN_MIN_OPM > 1. or self.B_YUTAI_GENERAL_SHORT_PCT > 100.:
             raise ValueError("Percentage/ratio threshold out of range")
         if self.B_MIN_SHORT_TO_VOLUME_20BD <= 0 or self.LONG_PRESSURE_TO_VOLUME <= 0:
@@ -165,7 +181,33 @@ def _change(record: dict, side: str) -> tuple[int | None, float | None]:
     return None, None
 
 
-def _growth(record: dict, rules: UniverseConfig, route: str) -> dict:
+def _has_forecast_special_profit(record: dict, rules: UniverseConfig) -> bool:
+    """Detect one-off special-profit distortion where forecast NP vastly exceeds core OP.
+
+    Requires BOTH FNP/FOP > threshold AND a sharp divergence from actuals (or core OP growth),
+    so structural equity-method firms (e.g., shipping/trading houses with steady non-operating
+    income where actual PER ~= forward PER) are not falsely flagged.
+    """
+    if record.get("guidance_status") != "valid":
+        return False
+    fnp = _number(record.get("forecast_net_income"))
+    fop = _number(record.get("forecast_operating_income"))
+    if fnp is None or fop is None or fnp <= 0 or fop <= 0:
+        return False
+    if fnp / fop <= rules.MAX_FORECAST_NP_TO_OP_RATIO:
+        return False
+    fwd_np = _number(record.get("forward_np_change"))
+    fwd_op = _number(record.get("forward_op_change"))
+    per_act = _number(record.get("per_actual"))
+    per_fwd = _number(record.get("per_forward"))
+    growth_gap = (fwd_np is not None and fwd_op is not None
+                  and (fwd_np - fwd_op) > rules.FORECAST_SPECIAL_PROFIT_EXCESS_GROWTH)
+    per_gap = (per_act is not None and per_fwd is not None and per_fwd > 0
+               and (per_act / per_fwd) > 1.5)
+    return bool(growth_gap or per_gap)
+
+
+def _growth(record: dict, rules: UniverseConfig, route: str, *, special_profit_distorted: bool = False) -> dict:
     cutoff = _timestamp(record.get("information_cutoff"))
     disclosed = _timestamp(record.get("forward_guidance_disclosed"))
     target, financial = _date(record.get("guidance_target")), _date(record.get("financial_asof"))
@@ -177,10 +219,14 @@ def _growth(record: dict, rules: UniverseConfig, route: str) -> dict:
     fwd_op = _number(record.get("forward_op_change")) if valid else None
     # Use core operating-profit guidance alongside net-income guidance so
     # extraordinary tax/special-loss noise does not penalize genuine core growth,
-    # while never masking a severe net-income drop (<= -30%).
+    # while never masking a severe net-income drop (<= -30%) and never letting
+    # one-off special profit inflate forward growth.
     effective_fwd = fwd_np
     fwd_basis = "forward_np_change"
-    if valid and forecast is not None and forecast > 0 and fwd_op is not None:
+    if valid and special_profit_distorted and fwd_op is not None:
+        effective_fwd = fwd_op
+        fwd_basis = "forward_op_change_special_profit_adjusted"
+    elif valid and forecast is not None and forecast > 0 and fwd_op is not None:
         if fwd_np is None or (fwd_np > -.30 and fwd_op > fwd_np):
             effective_fwd = fwd_op
             fwd_basis = "forward_op_change"
@@ -200,6 +246,8 @@ def _growth(record: dict, rules: UniverseConfig, route: str) -> dict:
         missing.append("guidance_unverified_or_unavailable")
     if valid and forecast <= 0:
         failed.append("forecast_loss_or_zero")
+    if valid and special_profit_distorted:
+        notes.append("forecast_special_profit_distortion")
     if valid and fwd_basis == "forward_op_change" and fwd_np is not None and fwd_np < 0:
         notes.append("forward_np_decline_offset_by_op_growth")
     if valid and fwd_op is not None and fwd_op <= -.15 and (fwd_np is None or fwd_np >= limits["forward_np_change"]):
@@ -213,7 +261,7 @@ def _growth(record: dict, rules: UniverseConfig, route: str) -> dict:
         # as bounded adjustments when available (zero penalty when missing).
         adj = 0.
         rev_rate = _number(record.get("forecast_op_revision_rate"))
-        if rev_rate is None:
+        if rev_rate is None and not special_profit_distorted:
             rev_rate = _number(record.get("forecast_revision_rate"))
         if rev_rate is not None:
             adj += max(-.12, min(.15, rev_rate / .20 * .15))
@@ -533,17 +581,21 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                else .6 * passes / 7 + .2 * int(record["op_income_stable"]) + .2 * int(record["Q2"]))
     ps, per = _number(record.get("ps")), _number(record.get("per"))
     per_fwd = _number(record.get("per_forward")) if guidance_ok else None
-    use_fwd_per = per_fwd is not None and per_fwd > 0
+    special_profit_distorted = _has_forecast_special_profit(record, rules)
+    use_fwd_per = per_fwd is not None and per_fwd > 0 and not special_profit_distorted
     eval_per = per_fwd if use_fwd_per else per
     eval_per_basis = ("forecast" if use_fwd_per
                       else (record.get("per_selected_basis") if eval_per is not None and record.get("per_selected_basis")
                             else "actual" if eval_per is not None else "unavailable"))
     out["registration_eval_per"] = eval_per
     out["registration_eval_per_basis"] = eval_per_basis
+    out["registration_forecast_special_profit_distorted"] = special_profit_distorted
     sector_ps = _number(record.get("ps_vs_sector"))
     op_margin = _number(record.get("operating_margin"))
     pbr = _number(record.get("pbr"))
     fcf_yield = _number(record.get("fcf_yield"))
+    is_risk_off = record.get("market_regime") == "risk_off"
+    inst_short = supply.get("institutional_short_ratio_sum")
 
     for route in ("a", "b"):
         prefix, upper = "registration_" + route + "_", route.upper()
@@ -558,24 +610,51 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                 route_hold.append("growth_oneoff_risk_review_required")
 
         # Route-specific overheated handling: A stays at 15%, B allows momentum up to B_MAX_MA200_DISTANCE
+        # (tightened to B_RISK_OFF_MAX_MA200_DISTANCE during risk_off selloffs).
         route_price_state = price_state
+        b_ma200_cap = rules.B_RISK_OFF_MAX_MA200_DISTANCE if is_risk_off else rules.B_MAX_MA200_DISTANCE
         if price_state == "overheated_wait":
-            if route == "b" and dist_ma200 is not None and dist_ma200 <= rules.B_MAX_MA200_DISTANCE and not is_pullback:
+            if route == "b" and dist_ma200 is not None and dist_ma200 <= b_ma200_cap and not is_pullback:
                 route_price_state = "uptrend_continuation"
                 route_warnings.append("momentum_extended_within_b_band")
             else:
                 route_hold.append("price_condition:overheated_wait")
+
+        # External TradingBot alignment: during risk_off, hold stocks already in 2-day SMA50 EXIT state
+        if is_risk_off and record.get("sma50_exit_2d") is True:
+            route_hold.append("sma50_exit_2d_risk_off_wait")
+
         route_price_warnings = sorted(set(
             [reason for reason in route_inputs + route_hold if reason.startswith("price_") or reason == "earnings_blackout"]
             + extra_price_warnings))
 
-        # Risk-off defensive guard on route A for extreme volatility
-        if route == "a" and record.get("market_regime") == "risk_off":
-            if ((atr_pct is not None and atr_pct > rules.A_RISK_OFF_MAX_ATR_PCT)
-                    or (vol_ann is not None and vol_ann > rules.A_RISK_OFF_MAX_VOL_ANNUAL)):
+        # Route A risk-off & institutional-short guards
+        if route == "a":
+            if inst_short is not None and inst_short >= rules.A_HIGH_INST_SHORT_WARN_RATIO:
+                route_warnings.append("high_institutional_short_observed")
+            if is_risk_off:
+                if ((atr_pct is not None and atr_pct > rules.A_RISK_OFF_MAX_ATR_PCT)
+                        or (vol_ann is not None and vol_ann > rules.A_RISK_OFF_MAX_VOL_ANNUAL)):
+                    route_hold.append("high_volatility_risk_off_wait")
+                if inst_short is not None and inst_short >= rules.A_RISK_OFF_MAX_INST_SHORT_RATIO:
+                    route_hold.append("high_institutional_short_risk_off_wait")
+                if eval_per is not None and eval_per > rules.A_RISK_OFF_MAX_PER:
+                    route_hold.append("a_high_valuation_risk_off_wait")
+                if sector_ps is not None and sector_ps > rules.A_RISK_OFF_MAX_PS_VS_SECTOR:
+                    route_hold.append("sector_valuation_rich_risk_off_wait")
+                if fcf_yield is not None and fcf_yield < 0:
+                    route_warnings.append("negative_fcf_in_risk_off")
+        elif is_risk_off:
+            # Route B risk-off guards: prevent chasing high-PER / ultra-volatile momentum in down markets
+            if ((atr_pct is not None and atr_pct > rules.B_RISK_OFF_MAX_ATR_PCT)
+                    or (vol_ann is not None and vol_ann > rules.B_RISK_OFF_MAX_VOL_ANNUAL)):
                 route_hold.append("high_volatility_risk_off_wait")
+            if eval_per is not None and eval_per > rules.B_RISK_OFF_MAX_PER:
+                route_hold.append("b_high_valuation_risk_off_wait")
+            if inst_short is not None and inst_short >= rules.A_HIGH_INST_SHORT_WARN_RATIO:
+                route_warnings.append("high_institutional_short_in_risk_off")
 
-        growth = _growth(record, rules, upper)
+        growth = _growth(record, rules, upper, special_profit_distorted=special_profit_distorted)
         route_inputs.extend(growth["missing"])
         route_excluded.extend(growth["failed"])
         route_warnings.extend(growth["notes"])
@@ -667,7 +746,8 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                 lvl = _unit(supply["short_to_volume_20bd"] / 1.0)
                 chg = _unit(supply["short_change_pct"] / 50.)
                 inst = supply.get("institutional_short_ratio_sum")
-                if inst is not None and inst > 0:
+                # In risk_off, institutional shorting reflects trend-following sell pressure rather than squeeze fuel.
+                if inst is not None and inst > 0 and not is_risk_off:
                     components["supply"] = rules.B_WEIGHT_SUPPLY * (.45 * lvl + .40 * chg + .15 * _unit(inst / .05))
                 else:
                     components["supply"] = rules.B_WEIGHT_SUPPLY * (.5 * lvl + .5 * chg)

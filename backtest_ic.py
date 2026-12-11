@@ -434,6 +434,7 @@ def run_single_snapshot(
     score_cols: List[str],
     lane_col: str,
     *, price_store: Any = None, price_snapshot: Optional[dict] = None,
+    price_cache: Optional[Dict[str, Optional[pd.DataFrame]]] = None,
 ) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """1つの screening_offline_*.csv について、forward returns / IC / lane_stats を計算する。
 
@@ -471,8 +472,13 @@ def run_single_snapshot(
         code = str(r.get("code") or "").strip()
         if not code:
             continue
-        prices = (_load_standard_prices(code, price_store, price_snapshot, sessions)
-                  if price_snapshot is not None else _load_prices_for_code(code))
+        if price_cache is not None and code in price_cache:
+            prices = price_cache[code]
+        else:
+            prices = (_load_standard_prices(code, price_store, price_snapshot, sessions)
+                      if price_snapshot is not None else _load_prices_for_code(code))
+            if price_cache is not None:
+                price_cache[code] = prices
         entry_date = market_entry
         if sessions is None and prices is not None:
             entry_date = _entry_reference_date(prices, context)
@@ -684,6 +690,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     all_fwd: List[pd.DataFrame] = []
     all_ic: List[pd.DataFrame] = []
     all_lane: List[pd.DataFrame] = []
+    shared_price_cache: Dict[str, Optional[pd.DataFrame]] = {}
 
     for m in masters:
         print(f"[INFO] processing {m.name} ...")
@@ -695,6 +702,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             lane_col=args.lane_col,
             price_store=price_store,
             price_snapshot=price_snapshot,
+            price_cache=shared_price_cache,
         )
         all_fwd.append(fwd)
         all_ic.append(ic)
