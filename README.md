@@ -216,6 +216,16 @@ python backtest_ic.py --master output_standard/history/<実行ID>/screening_offl
 
    ブランチは公開する先端、各タグ本体はそのタグオブジェクト、各 `^{}` は対象コードのコミットと照合します。コードの後に文書をコミットした場合、ブランチには文書コミット、タグには元のコードコミットのSHAを使います。すべて一致した時点で公開完了です。
 
+### 2026-12-11のv1.6.0公開手順
+
+v1.6.0 のコードコミットは `923e0e9f06ff13070a7b96fd9c75c856e5913af9`、注釈付きタグは `code-v1.6.0`（`40d441caede0c7e9697e0cb6dfaea90f2dd2dcd0`）と `release-v1.6.0`（`58e5d8cde69c606e6b8dd5f32b46c967676dac53`）です。
+
+`MOTOKI\\satou` のPowerShellで次を実行すると、ブランチ先端と両タグをGiteaへ一括プッシュし、`ls-remote` で完全SHAを照合して検証証跡を `output/gitea-publish-v1.6.0-verified.json` へ保存します。
+
+```powershell
+python -I C:\project\antifragile_thematic_alpha\output\gitea_publish_v1_6_0.py
+```
+
 ### 2026-12-03のv1.5.1公開手順
 
 v1.5.1 のコードコミットは `c00aab7e1c9aee2668245150f31000f496228bf1`、注釈付きタグは `code-v1.5.1`（`38b4c87c6da94c7eb9002d0715b5065fb51e86af`）と `release-v1.5.1`（`1f3b9bf5e7f702e87048fe781578e563c049a6a1`）です。
