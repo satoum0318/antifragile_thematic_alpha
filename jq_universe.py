@@ -10,9 +10,10 @@ import datetime as dt
 import math
 from dataclasses import asdict, dataclass, fields
 from numbers import Real
+from statistics import median
 from typing import Any, Mapping
 
-UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-2.2"
+UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-2.3"
 B_REFERENCE_LIMIT = 2
 JST = dt.timezone(dt.timedelta(hours=9))
 
@@ -49,6 +50,11 @@ def _unit(value: float) -> float:
 def _at_least(value: float, minimum: float) -> bool:
     """Allow roundoff at inclusive limits on computed ratios."""
     return value >= minimum or math.isclose(value, minimum, rel_tol=1e-12)
+
+
+def _above(value: float, limit: float) -> bool:
+    """Treat rounding at a strict boundary as equality."""
+    return not _at_least(limit, value)
 
 
 @dataclass(frozen=True)
@@ -206,7 +212,7 @@ def _has_forecast_special_profit(record: dict, rules: UniverseConfig) -> bool:
     per_act = _number(record.get("per_actual"))
     per_fwd = _number(record.get("per_forward"))
     growth_gap = (fwd_np is not None and fwd_op is not None
-                  and (fwd_np - fwd_op) > rules.FORECAST_SPECIAL_PROFIT_EXCESS_GROWTH)
+                  and _above(fwd_np - fwd_op, rules.FORECAST_SPECIAL_PROFIT_EXCESS_GROWTH))
     per_gap = (per_act is not None and per_fwd is not None and per_fwd > 0
                and (per_act / per_fwd) > 1.5)
     return bool(growth_gap or per_gap)
@@ -228,11 +234,12 @@ def _growth(record: dict, rules: UniverseConfig, route: str, *, special_profit_d
     # one-off special profit inflate forward growth.
     effective_fwd = fwd_np
     fwd_basis = "forward_np_change"
-    if valid and special_profit_distorted and fwd_op is not None:
-        effective_fwd = fwd_op
-        fwd_basis = "forward_op_change_special_profit_adjusted"
-    elif valid and forecast is not None and forecast > 0 and fwd_op is not None:
-        if fwd_np is None or (fwd_np > -.30 and fwd_op > fwd_np):
+    if (valid and forecast > 0 and fwd_op is not None
+            and (fwd_np is None or _above(fwd_np, -.30))):
+        if special_profit_distorted:
+            effective_fwd = fwd_op
+            fwd_basis = "forward_op_change_special_profit_adjusted"
+        elif fwd_np is None or fwd_op > fwd_np:
             effective_fwd = fwd_op
             fwd_basis = "forward_op_change"
     values = {"sales_cagr": _number(record.get("sales_cagr")),
@@ -413,28 +420,55 @@ def _supply(record: dict, rules: UniverseConfig) -> dict:
             "comparison_valid": not problems}
 
 
-def _defense_unit_score(record: dict) -> tuple[float, bool]:
-    """Low-volatility / drawdown / balance-sheet defense score in [0, 1]."""
-    parts = []
+def _scoring_fcf_yield(record: dict, latest: float | None) -> tuple[float | None, str]:
+    """Use all three comparable fiscal years, including investment outflows."""
+    # Only standalone legacy rows omit the audit key entirely. An incomplete
+    # audit must never replace a low median with a favorable single year.
+    if "financial_history_audit" not in record and latest is not None:
+        return latest, "latest"
+    cap = _number(record.get("market_cap"))
+    history = record.get("financial_history_audit")
+    if (record.get("annual_comparable") is not True or cap is None or cap <= 0
+            or not isinstance(history, list) or len(history) < 3):
+        return None, "missing"
+    flows = []
+    for fy in history[:3]:
+        if not isinstance(fy, dict) or fy.get("currency") != "JPY":
+            return None, "missing"
+        cfo = _number(fy.get("operating_cash_flow"))
+        cfi = _number(fy.get("investing_cash_flow"))
+        if cfo is None or cfi is None or not math.isfinite(cfo + cfi):
+            return None, "missing"
+        flows.append(cfo + cfi)
+    value = median(flows) / cap
+    return (value, "median_3y") if math.isfinite(value) else (None, "missing")
+
+
+def _defense_units(record: dict) -> dict[str, float | None]:
+    """Keep each input's slot even when its evidence is unavailable."""
     vol = _number(record.get("vol_annual_20d"))
-    if vol is not None and vol >= 0:
-        # 15% annual vol -> 1.0, 65% annual vol -> 0.0
-        parts.append(_unit((.65 - vol) / .50))
     atr = _number(record.get("atr_14_pct"))
-    if atr is not None and atr >= 0:
-        # 1.2% daily ATR -> 1.0, 6.2% daily ATR -> 0.0 (protects tight intraday STOP)
-        parts.append(_unit((.062 - atr) / .050))
     mdd = _number(record.get("max_drawdown"))
-    if mdd is not None and mdd <= 0:
-        # -10% DD -> 1.0, -60% DD -> 0.0
-        parts.append(_unit((.60 + mdd) / .50))
     eq = _number(record.get("equity_ratio"))
-    if eq is not None:
-        # 20% equity ratio -> 0.0, 70%+ -> 1.0
-        parts.append(_unit((eq - .20) / .50))
-    if not parts:
-        return .5, False
-    return sum(parts) / len(parts), True
+    return {
+        "vol_annual_20d": _unit((.65 - vol) / .50) if vol is not None and vol >= 0 else None,
+        "atr_14_pct": _unit((.062 - atr) / .050) if atr is not None and atr >= 0 else None,
+        "max_drawdown": _unit((.60 + mdd) / .50) if mdd is not None and mdd <= 0 else None,
+        "equity_ratio": _unit((eq - .20) / .50) if eq is not None else None,
+    }
+
+
+def _previous_a_score(components: dict, rules: UniverseConfig, base_val: float,
+                      pbr_unit: float | None, latest_fcf: float | None, defense: list[float]) -> float:
+    """Compare 2.2 valuation and defense weights holding today's other inputs fixed."""
+    extras = [] if pbr_unit is None else [pbr_unit]
+    if latest_fcf is not None:
+        extras.append(_unit((latest_fcf + .02) / .10))
+    valuation = .70 * base_val + .30 * (sum(extras) / len(extras)) if extras else base_val
+    old = dict(components)
+    old["valuation"] = valuation * rules.A_WEIGHT_VALUATION
+    old["defense"] = (sum(defense) / len(defense) if defense else .5) * rules.A_WEIGHT_DEFENSE
+    return sum(old.values())
 
 
 def _b_reference(record, rules, hold, excluded, components, growth, strict_eligible, supply=None):
@@ -596,7 +630,8 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
         if record.get("market_regime") == "risk_off":
             hold.append("basing_market_risk_off")
     supply = _supply(record, rules)
-    defense_unit, defense_observed = _defense_unit_score(record)
+    defense_units = _defense_units(record)
+    observed_defense = [value for value in defense_units.values() if value is not None]
     out = {"registration_logic_version": UNIVERSE_LOGIC_VERSION,
            "registration_is_order_permission": False, "registration_price_state": price_state,
            "registration_price_warnings": sorted(set(
@@ -626,6 +661,11 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
     op_margin = _number(record.get("operating_margin"))
     pbr = _number(record.get("pbr"))
     fcf_yield = _number(record.get("fcf_yield"))
+    scoring_fcf, fcf_basis = _scoring_fcf_yield(record, fcf_yield)
+    pbr_unit = _unit(1. - pbr / 3.) if pbr is not None and pbr > 0 else None
+    fcf_unit = _unit((scoring_fcf + .02) / .10) if scoring_fcf is not None else None
+    out["registration_a_scoring_fcf_yield"] = scoring_fcf
+    out["registration_a_scoring_fcf_basis"] = fcf_basis
     is_risk_off = record.get("market_regime") == "risk_off"
     inst_short = supply.get("institutional_short_ratio_sum")
 
@@ -648,7 +688,7 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
             cap = rules.B_MAX_MA200_DISTANCE
             if is_risk_off:
                 cap = min(cap, rules.B_RISK_OFF_MAX_MA200_DISTANCE)
-            if not _at_least(cap, dist_ma200):
+            if _above(dist_ma200, cap):
                 route_price_state = "overheated_wait"
             elif price_state == "overheated_wait" and not is_pullback:
                 route_price_state = "uptrend_continuation"
@@ -717,6 +757,13 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
             route_excluded.append("per_outside_route_range")
 
         if route == "a":
+            base_val = None
+            if pbr_unit is None:
+                route_warnings.append("valuation_pbr_unavailable")
+            if fcf_basis == "missing":
+                route_warnings.append("valuation_fcf_unavailable")
+            elif fcf_basis == "latest":
+                route_warnings.append("valuation_fcf_latest_only")
             if sector_ps is None or sector_ps <= 0:
                 route_inputs.append("sector_ps_comparison_unavailable")
                 valuation = None
@@ -728,12 +775,8 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                 sec_ps_score = _unit(1. - sector_ps / 2.)
                 ps_score = _unit(1. - ps / eff_max_ps)
                 base_val = .40 * ey_score + .35 * sec_ps_score + .25 * ps_score
-                ext_scores = []
-                if pbr is not None and pbr > 0:
-                    ext_scores.append(_unit(1. - pbr / 3.0))
-                if fcf_yield is not None:
-                    ext_scores.append(_unit((fcf_yield + .02) / .10))
-                valuation = (.70 * base_val + .30 * (sum(ext_scores) / len(ext_scores))) if ext_scores else base_val
+                # A missing input cannot transfer its weight to a higher-scoring one.
+                valuation = .70 * base_val + .15 * ((pbr_unit or 0.) + (fcf_unit or 0.))
         else:
             valuation = None if ps is None or eval_per is None or ps <= 0 or eval_per <= 0 else (
                 .5 * _unit(1. - ps / max_ps) + .5 * _unit(1. - eval_per / max_per))
@@ -774,8 +817,8 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                       "valuation": None if valuation is None else valuation * getattr(rules, upper + "_WEIGHT_VALUATION"),
                       "technical": None if technical is None else technical * getattr(rules, upper + "_WEIGHT_TECHNICAL")}
         if route == "a":
-            components["defense"] = defense_unit * rules.A_WEIGHT_DEFENSE
-            if not defense_observed:
+            components["defense"] = sum(observed_defense) / len(defense_units) * rules.A_WEIGHT_DEFENSE
+            if len(observed_defense) < len(defense_units):
                 route_warnings.append("defense_inputs_unverified")
         if route == "b":
             if (supply["reasons"] or supply["short_balance_positive"] is None
@@ -791,6 +834,17 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
         score = None if any(value is None for value in components.values()) else sum(components.values())
         if score is None:
             route_inputs.append("score_components_unavailable")
+        if route == "a":
+            optional = {"pbr": pbr_unit, "fcf_yield": fcf_unit}
+            missing = [key for key, value in {**optional, **defense_units}.items() if value is None]
+            missing_weight = (.15 * rules.A_WEIGHT_VALUATION * sum(value is None for value in optional.values())
+                              + rules.A_WEIGHT_DEFENSE * (1. - len(observed_defense) / len(defense_units)))
+            out["registration_a_score_missing_inputs"] = missing
+            out["registration_a_score_available_max"] = 100. - missing_weight if score is not None else None
+            out["registration_a_score_upper_bound"] = min(100., score + missing_weight) if score is not None else None
+            out["registration_a_score_previous"] = (
+                _previous_a_score(components, rules, base_val, pbr_unit, fcf_yield, observed_defense)
+                if score is not None and base_val is not None else None)
         route_hold.extend(route_inputs)
         status = "excluded" if route_excluded else "hold" if route_hold else "eligible"
         if route == "b":

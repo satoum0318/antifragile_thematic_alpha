@@ -68,6 +68,9 @@ LABELS = {
     "momentum_extended_within_b_band": "MA200乖離15%超（B枠モメンタム許容帯内）",
     "forward_op_contraction_vs_np_growth": "予想営業利益は減益だが予想純利益のみ増益（特益依存を確認）",
     "defense_inputs_unverified": "ディフェンス指標の一部未確認",
+    "valuation_pbr_unavailable": "PBR未確認のため該当配点を留保",
+    "valuation_fcf_unavailable": "3期のFCFを確認できず該当配点を留保",
+    "valuation_fcf_latest_only": "旧形式の単年FCFで採点",
     "extreme_long_balance_growth_with_weak_price": "買残大幅増と株価の弱さ（株価基準日までの21営業日）",
     "long_balance_growth_with_weak_price": "買残増と株価の弱さ（株価基準日までの21営業日）",
     "short_balance_growth_with_weak_price": "売残増と株価の弱さ（株価基準日までの21営業日）",
@@ -316,8 +319,119 @@ def _financial_table(lines: list[str], candidates: list[dict], lane: str) -> Non
                      f"{_fmt(eval_per)}（{basis}、{cap_source}）"])
     _table(lines, ["コード", "通期営業利益・前年比（採点）", "直近累計営業利益・前年同期比",
                    "会社予想純利益・前期実績比", "会社予想営業利益・前期実績比", "同一年度の前回公表予想比",
-                   "実績・会社予想PER（倍）", "PBR / ROE / FCF利回り", "採点用PER（倍）・時価総額基準"], rows)
+                   "実績・会社予想PER（倍）", "PBR / ROE / 単年FCF利回り", "採点用PER（倍）・時価総額基準"], rows)
+    if lane == "a":
+        _valuation_evidence(lines, candidates)
+    _valuation_table(lines, candidates)
     _reverse_dcf_table(lines, candidates)
+
+
+_VALUE_STATUS = {
+    "ok": "算定済み", "no_dividend": "無配", "variable_dividend": "配当変動", "incomparable_history": "比較可能な3期不足",
+    "unverified_dps": "配当の株式基準未確認", "stale_financials": "財務の鮮度未確認",
+    "missing_payout": "配当総額等の不足", "unsustainable_payout": "配当性向の条件外", "forecast_cut": "減配予想",
+    "invalid_inputs": "入力不備", "missing_price": "株価不足", "currency_unverified": "通貨未確認",
+    "missing_market_cap": "時価総額不足", "missing_jpy_financials": "円建て財務不足",
+    "missing_income_or_equity": "利益・期首自己資本不足", "missing_positive_equity": "正の自己資本を確認できず",
+    "nonpositive_equity": "試算株主価値が0以下", "missing_cash_flow": "CF不足",
+    "unstable_cash_flow": "営業CF・簡易FCFに非正の期あり", "financial_sector": "金融業対象外",
+    "missing_capital_inputs": "投下資本等の前提なし", "missing_operating_income": "営業利益不足",
+    "out_of_scope": "対象外", "future_disclosure": "締切後の開示", "unverified_disclosure": "開示日時未確認",
+    "later_override_ignored": "締切後の個別設定を除外", "consolidation_change": "連結範囲の変更",
+    "positive_investing_cash_flow": "投資CFが正の期あり", "shares_proxy": "株数は推定",
+    "earnings_quality": "利益の持続性に注意", "financial_inputs_not_applicable": "金融業のためFCFF・ROICの指定を除外",
+}
+
+
+def _valuation_table(lines: list[str], candidates: list[dict], *, detailed: bool = False) -> None:
+    items = [r for r in candidates if "valuation_status" in r]
+    if not items:
+        return
+    lines += ["**1株の参考価値**（円）", "",
+              "各列は異なる仮定での試算です。最高値や平均を採点には使いません。簿価は比較用です。", ""]
+    rows = []
+    notes = []
+    for row in items:
+        def amount(key, status):
+            price = _number(row.get(key))
+            if price is not None:
+                return _fmt(price)
+            reason = row.get(status) or row.get("valuation_status")
+            return _VALUE_STATUS.get(reason, "未評価")
+
+        name = f"{row.get('code')} {row.get('name', '')}"
+        method = {"zero_growth": "一定", "two_stage": "二段階", "explicit": "指定配当"}.get(row.get("ddm_method"))
+        div = amount("ddm_price", "ddm_status")
+        cash = amount("cash_value_price", "cash_value_status")
+        if row.get("cash_value_price") is not None:
+            cash += "（FCFF）" if row.get("cash_value_basis") == "fcff_path" else "（簡易）"
+        rows.append([name, _fmt(row.get("price")), _percent(row.get("valuation_equity_cost"), fraction=True),
+                     div + (f"（{method}）" if method else ""), amount("residual_price", "residual_status"),
+                     cash, _fmt(row.get("equity_book_per_share"))])
+        alerts = [_VALUE_STATUS.get(k, k) for k in row.get("valuation_warnings") or []]
+        if row.get("asset_status") == "adjusted":
+            alerts.append("調整後の純資産価値 " + _fmt(row.get("adjusted_nav_per_share"), 2, "円"))
+        if row.get("roic_status") == "ok":
+            alerts.append(f"ROIC {_percent(row['roic'], fraction=True)}、WACC {_percent(row['wacc'], fraction=True)}、"
+                          f"差 {row['roic_wacc_spread']*100:+.1f}ポイント")
+        elif detailed and row.get("roic_status") != "financial_sector":
+            alerts.append("ROIC " + _VALUE_STATUS.get(row.get("roic_status"), "未評価"))
+        if row.get("cash_value_basis") == "fcff_path":
+            alerts.append("FCFFのWACC " + _percent(row.get("wacc"), fraction=True))
+        if alerts:
+            notes.append(f"- {_escape(row.get('code'))} " + " ／ ".join(_escape(s) for s in alerts))
+    _table(lines, ["銘柄", "株価", "株主資本コスト", "配当割引", "残余利益", "DCF", "自己資本簿価"], rows)
+    lines += [f"残余利益は過去2期のROEを基に{items[0].get('valuation_years')}年で超過利益が縮小する想定です。"
+              "簡易DCFは3期の営業CF＋投資CFの中央値を使い、成長率と純借入をゼロとしています。", ""]
+    if notes:
+        lines += notes + [""]
+
+
+def valuation_report(records: list[dict], meta: dict, top: int, single: bool) -> str:
+    counts = Counter(method for row in records for method in row.get("valuation_methods") or [])
+    n = sum(r.get("valuation_status") == "ok" for r in records)
+    financial = sum(r.get("model_scope") == "financial" for r in records)
+    spreads = sum(r.get("roic_status") == "ok" for r in records)
+    lines = ["# 銘柄別の参考価値", "",
+             f"価格基準日 {_escape(meta.get('price_asof_date'))} ／ 情報締切 {_escape(meta.get('information_cutoff'))}",
+             f"元の実行ID {_escape(meta.get('run_id'))} ／ 入力状態 {_escape(meta.get('run_status'))} ／ "
+             f"選定仕様 {_escape(meta.get('registration_logic_version'))}", "",
+             f"{len(records):,}件中 **{n:,}件** で少なくとも1方式を算定しました。"
+             f"配当割引 {counts['ddm']:,}件、残余利益 {counts['residual']:,}件、DCF {counts['dcf']:,}件で重複があります。", "",
+             f"ROICとWACCの差を計算できたのは{spreads:,}件です。期首投下資本、税率、WACCは個別設定が必要です。", "",
+             "元の判定と順位を使用します。全件の前提・未評価理由は `valuation.csv` で確認できます。"
+             f"金融業{financial:,}件は一般企業向けのA・Bと分け、`financial_valuations.csv` にも収録しています。", ""]
+    if single:
+        sections = [("指定銘柄", records)]
+    else:
+        selected = groups(records, top)
+        sections = [("A 候補", selected["top_registration_a.csv"]),
+                    ("B 候補", selected["top_registration_b.csv"]),
+                    ("B 参考候補", selected["top_registration_reference_b.csv"])]
+        lines += ["選定の偏りと算定できない銘柄の分布は [監査結果](screening_audit.md) にあります。", ""]
+    for title, items in sections:
+        lines += ["## " + title, ""]
+        if not items:
+            lines += ["該当なし", ""]
+            continue
+        _valuation_table(lines, items, detailed=single)
+        _reverse_dcf_table(lines, items)
+    return "\n".join(lines) + "\n"
+
+
+def _valuation_evidence(lines: list[str], candidates: list[dict]) -> None:
+    points = []
+    for row in candidates:
+        if "registration_a_score_previous" not in row:
+            continue
+        basis = {"median_3y": "3期中央値", "latest": "単年", "missing": "未確認"}.get(
+            row.get("registration_a_scoring_fcf_basis"), "未確認")
+        points.append([row.get("code"), basis, _percent(row.get("registration_a_scoring_fcf_yield"), fraction=True),
+                       _fmt(row.get("registration_a_score_previous")), _fmt(row.get("registration_a_score")),
+                       _fmt(row.get("registration_a_score_upper_bound"))])
+    if points:
+        lines += ["**Aの配点確認**　比較点は同じ成長判定に旧配点を適用した値です。上限は未確認項目を満点とした場合です。", ""]
+        _table(lines, ["コード", "FCF根拠", "採点用利回り", "旧配点", "確認済み点", "上限"], points)
 
 
 def _reverse_dcf_table(lines: list[str], candidates: list[dict], *, show_identity: bool = False) -> None:

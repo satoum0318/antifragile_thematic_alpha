@@ -30,7 +30,7 @@ DEFAULT_BUDGET = None  # Let the bot's active config select its checkpoint size.
 
 def _build_bot_argv(args: argparse.Namespace) -> List[str]:
     argv = ["JQuamtsScreeningBot.py", "--phase", args.phase]
-    if args.phase in {"analyze", "screen", "interactive", "reverse-dcf"}:
+    if args.phase in {"analyze", "screen", "interactive", "reverse-dcf", "valuation"}:
         argv += ["--top", str(args.top)]
     if args.phase in {"collect", "collect_all", "fields-audit", "margin_refresh", "screen", "update", "interactive"}:
         if args.budget is not None:
@@ -69,7 +69,7 @@ def main():
     parser.add_argument("--phase",
                         choices=["screen", "show-report", "status", "update", "collect", "collect_all",
                                  "analyze", "single", "interactive", "fields-audit", "cache-audit", "cache-gc", "sector-update",
-                                 "margin_refresh", "margin_analyze", "reverse-dcf"],
+                                 "margin_refresh", "margin_analyze", "reverse-dcf", "valuation"],
                         default=DEFAULT_PHASE)
     parser.add_argument("--top", type=int, default=DEFAULT_TOP)
     parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET)

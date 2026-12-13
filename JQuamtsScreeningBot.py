@@ -46,6 +46,8 @@ import requests
 from jq_margin import adapt_margin_bundle, margin_diagnostic as _margin_diagnostic
 import jq_margin_workflow
 import jq_reverse_dcf
+import jq_valuation
+import jq_screening_audit
 import jq_universe
 import jq_universe_report
 import jq_screening_workflow
@@ -53,7 +55,7 @@ import jq_screening_ui
 
 LOGIC_VERSION = 'JQ-STD-CORRECTED-1.4'
 REGISTRATION_LOGIC_VERSION = jq_universe.UNIVERSE_LOGIC_VERSION
-CODE_VERSION = '1.7.0'
+CODE_VERSION = '1.8.0'
 SHORT_HISTORY_DAYS = 90
 SHORT_ENDPOINT = 'markets/short-sale-report'
 CACHE_SCHEMA = 'jq-standard-raw-v1'
@@ -325,6 +327,7 @@ class Config:
     # Independent registration ranking; omitted values use versioned RC defaults.
     REGISTRATION_RULES: Optional[dict] = None
     REVERSE_DCF: Optional[dict] = None
+    VALUATION: Optional[dict] = None
     # Audit attestations: never filled automatically. See config.example.json.
     currency_rules: Optional[list] = None
     currency_overrides: Optional[dict] = None
@@ -337,9 +340,14 @@ class Config:
         """Preserve pre-1.7 collection checkpoints and scoring universe IDs."""
         values = asdict(self)
         values.pop('REVERSE_DCF')
+        values.pop('VALUATION')
         return values
 
     def validate(self) -> None:
+        try:
+            jq_valuation.settings(self.VALUATION)
+        except ValueError as exc:
+            raise DataError('Invalid VALUATION: '+str(exc)) from exc
         try:
             jq_reverse_dcf.settings(self.REVERSE_DCF)
         except ValueError as exc:
@@ -403,7 +411,7 @@ class Config:
         defaults = cls()
         for key in known:
             if key.isupper() and key in os.environ and os.environ[key].strip():
-                if key in ('REGISTRATION_RULES', 'REVERSE_DCF'):
+                if key in ('REGISTRATION_RULES', 'REVERSE_DCF', 'VALUATION'):
                     try:
                         raw[key] = json.loads(os.environ[key])
                     except ValueError as exc:
@@ -3700,8 +3708,10 @@ def score_snapshot(store: Store, snap: dict, cfg: Config, asof: Optional[dt.date
     records.sort(key=rank_key)
     # Both rankings are final. Reuse the same cutoff-filtered, audited FYs as scoring.
     dcf_settings = jq_reverse_dcf.settings(cfg.REVERSE_DCF)
+    valuation_settings = jq_valuation.settings(cfg.VALUATION)
     for record in records:
         record.update(jq_reverse_dcf.diagnose(record, dcf_settings, information))
+        record.update(jq_valuation.diagnose(record, valuation_settings, information))
     complete_count=sum(snap.get('symbols',{}).get(r['code'],{}).get('complete',False) for r in records)
     status='diagnostic_only' if global_issues else 'partial_universe' if complete_count<len(records) or any(r.get('common_issues') for r in records) else 'complete'
     workflow_counts=(snap.get('screening_workflow') or {}).get('counts') or {}
@@ -3721,6 +3731,9 @@ def score_snapshot(store: Store, snap: dict, cfg: Config, asof: Optional[dt.date
           'reverse_dcf':{'version':jq_reverse_dcf.VERSION,
                          'defaults':{k:dcf_settings[k] for k in jq_reverse_dcf.DEFAULTS},
                          'status_counts':dict(Counter(r['reverse_dcf_status'] for r in records))},
+          'valuation':{'version':jq_valuation.VERSION,
+                       'defaults':{k:valuation_settings[k] for k in jq_valuation.DEFAULTS},
+                       'status_counts':dict(Counter(r['valuation_status'] for r in records))},
           'config':asdict(cfg),'config_hash':digest(asdict(cfg)),'input_hash':digest(snap),
           **registration_meta}
     return clean(records),clean(benchmarks),clean(meta)
@@ -3749,6 +3762,7 @@ MIN_COLUMNS = [
     'ma200_cross_count_60d','turnover_persistence','positive_return_top3_share_63d',
     'scenario_price_bear','scenario_price_base','scenario_price_bull','scenario_confidence',
     *jq_reverse_dcf.COLUMNS,
+    *jq_valuation.COLUMNS,
     'stop_reference_price','stop_distance_ratio','stop_method','legacy_tp_reference',
     'suggested_take_profit','recommended_shares',
 ]
@@ -3774,6 +3788,27 @@ def reverse_dcf_csv(records: list[dict]) -> bytes:
         'registration_a_rank', 'registration_b_rank', 'price', 'market_cap', 'market_cap_source',
         'financial_asof', 'currency_source', 'consolidation_scope_changed', *jq_reverse_dcf.COLUMNS,
     ])
+
+
+def write_valuation_files(stage: Path, rows: list[dict], meta: dict, top: int, single: bool = False) -> None:
+    columns = [
+        'run_id', 'price_asof_date', 'information_cutoff', 'code', 'name', 'sector', 'model_scope',
+        'price', 'market_cap', 'market_cap_source', 'financial_asof', 'currency_source',
+        'registration_a_rank', 'registration_b_rank', 'registration_a_score',
+        'registration_a_score_previous', 'registration_a_score_missing_inputs',
+        'registration_a_score_available_max', 'registration_a_score_upper_bound',
+        'registration_a_scoring_fcf_basis', 'registration_a_scoring_fcf_yield',
+        *jq_valuation.COLUMNS, *jq_reverse_dcf.COLUMNS,
+    ]
+    atomic_bytes(stage/'valuation.csv', csv_bytes(rows, columns))
+    financials = [r for r in rows if r.get('model_scope') == 'financial']
+    atomic_bytes(stage/'financial_valuations.csv', csv_bytes(financials, columns))
+    report = jq_universe_report.valuation_report(rows, meta, top, single)
+    atomic_bytes(stage/'valuation.md', report.encode('utf-8'))
+    if not single:
+        audit = jq_screening_audit.audit(rows, meta)
+        atomic_json(stage/'screening_audit.json', audit)
+        atomic_bytes(stage/'screening_audit.md', jq_screening_audit.markdown(audit).encode('utf-8'))
 
 
 def md_escape(x: Any) -> str:
@@ -3823,6 +3858,7 @@ def write_run(records: list[dict], benchmarks: dict, meta: dict, output: Path,
     meta['source_sha256']=hashlib.sha256(source.read_bytes()).hexdigest()
     meta['source_sha256_by_file']={name:hashlib.sha256((source.parent/name).read_bytes()).hexdigest()
         for name in ('JQuamtsScreeningBot.py','jq_margin.py','jq_margin_workflow.py','jq_reverse_dcf.py',
+                     'jq_dividend_model.py','jq_valuation.py','jq_screening_audit.py',
                      'jq_universe.py','jq_universe_report.py','jq_screening_workflow.py','jq_screening_ui.py')}
     for r in rows:r['run_id']=run_id;r.setdefault('logic_version',LOGIC_VERSION);r.setdefault('code_version',CODE_VERSION)
     meta['result_hash_excluding_run_id']=digest([{k:v for k,v in r.items() if k!='run_id'} for r in rows])
@@ -3855,6 +3891,8 @@ def write_run(records: list[dict], benchmarks: dict, meta: dict, output: Path,
             atomic_bytes(stage/name,csv_bytes(data,output_cols))
         if meta.get('reverse_dcf', {}).get('defaults', {}).get('enabled'):
             atomic_bytes(stage/'reverse_dcf.csv',reverse_dcf_csv(rows))
+        if 'valuation' in meta:
+            write_valuation_files(stage, rows, meta, top)
         atomic_json(stage/'screening_results.json',rows)
         atomic_json(stage/'sector_benchmarks.json',benchmarks)
         counts={k:dict(Counter('unknown' if r.get(k) is None else str(r.get(k)).lower() for r in rows)) for k in
@@ -3967,11 +4005,12 @@ def single_from_run(code: str, output: Path, run_id: Optional[str]=None) -> dict
 
 
 def reverse_dcf_from_run(output: Path, cfg: Config, run_id: Optional[str]=None,
-                         code: Optional[str]=None, top: int=10) -> Path:
-    """Re-evaluate only the DCF assumptions without publishing a new screening run."""
+                         code: Optional[str]=None, top: int=10, *, all_models: bool=False) -> Path:
+    """Re-evaluate valuation assumptions without publishing a new screening run."""
     settings = jq_reverse_dcf.settings(cfg.REVERSE_DCF)
-    if not settings['enabled']:
+    if not settings['enabled'] and not all_models:
         raise DataError('REVERSE_DCF is disabled')
+    valuation_settings = jq_valuation.settings(cfg.VALUATION)
     run_id, meta, rows = _verified_run(output, run_id)
     cutoff = timestamp(meta.get('information_cutoff'))
     if not cutoff or meta.get('run_id') != run_id:
@@ -3985,23 +4024,33 @@ def reverse_dcf_from_run(output: Path, cfg: Config, run_id: Optional[str]=None,
         if row.get('run_id') != run_id or timestamp(row.get('information_cutoff')) != cutoff:
             raise DataError('reverse_dcf_source_row_mismatch')
         row.update(jq_reverse_dcf.diagnose(row, settings, cutoff))
-    counts = dict(Counter(r['reverse_dcf_status'] for r in rows))
-    report = jq_universe_report.reverse_dcf_report(rows, meta, counts, top, code is not None)
-    root = output/'reverse_dcf'
-    ident = new_id('dcf_')
+        if all_models:
+            row.update(jq_valuation.diagnose(row, valuation_settings, cutoff))
+    key = 'valuation_status' if all_models else 'reverse_dcf_status'
+    counts = dict(Counter(r[key] for r in rows))
+    root = output/('valuation' if all_models else 'reverse_dcf')
+    ident = new_id('val_' if all_models else 'dcf_')
     stage = root/('.incomplete_'+ident)
     stage.mkdir(parents=True)
-    atomic_bytes(stage/'reverse_dcf.csv', reverse_dcf_csv(rows))
-    atomic_bytes(stage/'reverse_dcf.md', report.encode('utf-8'))
+    if all_models:
+        write_valuation_files(stage, rows, meta, top, code is not None)
+    else:
+        report = jq_universe_report.reverse_dcf_report(rows, meta, counts, top, code is not None)
+        atomic_bytes(stage/'reverse_dcf.csv', reverse_dcf_csv(rows))
+        atomic_bytes(stage/'reverse_dcf.md', report.encode('utf-8'))
     atomic_json(stage/'manifest.json', {
         'source_run_id':run_id, 'source_sha256':meta['outputs']['screening_results.json'],
         'source_status':meta.get('run_status'), 'price_asof_date':meta.get('price_asof_date'),
         'information_cutoff':cutoff, 'generated_at':now_jst(), 'code_version':CODE_VERSION,
-        'version':jq_reverse_dcf.VERSION, 'settings':settings, 'status_counts':counts,
+        'version':jq_valuation.VERSION if all_models else jq_reverse_dcf.VERSION,
+        'settings':valuation_settings if all_models else settings, 'status_counts':counts,
+        **({'reverse_dcf_settings':settings, 'source_registration_version':meta.get('registration_logic_version')}
+           if all_models else {}),
         'outputs':{p.name:hashlib.sha256(p.read_bytes()).hexdigest() for p in stage.iterdir()},
     })
     _replace_with_retry(stage, root/ident)
-    LOG.info('逆DCF 算定済み %s / %s 銘柄。元の選定結果は保持しています。', counts.get('ok',0), len(rows))
+    LOG.info('%s 算定済み %s / %s 銘柄。元の選定結果は保持しています。',
+             '企業価値評価' if all_models else '逆DCF', counts.get('ok',0), len(rows))
     return root/ident
 
 
@@ -4234,7 +4283,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--phase', choices=[
         'collect', 'collect_all', 'update', 'analyze', 'single', 'interactive',
         'fields-audit', 'cache-audit', 'cache-gc', 'sector-update', 'status',
-        'margin_refresh', 'margin_analyze', 'screen', 'show-report', 'reverse-dcf'
+        'margin_refresh', 'margin_analyze', 'screen', 'show-report', 'reverse-dcf', 'valuation'
     ], default='interactive', help='引数なしで日本語の対話メニュー')
     p.add_argument('--apply-gc', action='store_true',
                    help='cache-gc時に未参照オブジェクトを実際に削除する（未指定時は安全なドライラン）')
@@ -4258,7 +4307,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument('--codes', help='収集する普通株コードをカンマ区切りで指定')
     p.add_argument('--snapshot-id', help='通常スナップショット。margin_refreshでは固定する取得元')
     p.add_argument('--margin-snapshot-id', help='analyze: 信用入力を明示選択（IDまたはlatest）。未指定は通常snapshot内。margin_analyzeは未指定で最新試行')
-    p.add_argument('--run-id', help='single / reverse-dcf で採点済みrun_idを指定')
+    p.add_argument('--run-id', help='single / reverse-dcf / valuation で採点済みrun_idを指定')
     p.add_argument('--asof', help='共通株価基準日 YYYY-MM-DD。collect_allは初回確定日を自動固定')
     p.add_argument('--information-cutoff', help='情報締切日時 JST、例: 2026-09-11T08:00:00+09:00')
     p.add_argument('--update-from', help='日付更新の開始日（最古の未確認期間を飛ばさないこと）')
@@ -4344,11 +4393,12 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
         elif meta['run_status'] == 'partial_universe':
             LOG.info('[部分母集団] 未収集または個別入力不足を含みます。メニュー1で収集を継続できます')
         return 2 if meta['run_status'] == 'diagnostic_only' else 0
-    if phase == 'reverse-dcf':
+    if phase in ('reverse-dcf', 'valuation'):
         if args.asof or args.information_cutoff or args.snapshot_id or args.margin_snapshot_id or args.codes:
-            raise DataError('逆DCFは保存済みの基準日と情報締切を使用します。--run-id と --code を指定できます')
-        path = reverse_dcf_from_run(args.output_dir, cfg, args.run_id, args.code, args.top)
-        print('[逆DCF出力] ' + str(path), flush=True)
+            raise DataError('保存済みの基準日と情報締切を使用します。--run-id と --code を指定できます')
+        path = reverse_dcf_from_run(args.output_dir, cfg, args.run_id, args.code, args.top,
+                                    all_models=phase == 'valuation')
+        print(('[企業価値評価] ' if phase == 'valuation' else '[逆DCF出力] ') + str(path), flush=True)
         return 0
     if phase == 'single':
         if not args.code:
@@ -4362,6 +4412,7 @@ def dispatch(args: argparse.Namespace, cfg: Config) -> int:
             'registration_supply_state','registration_supply_reasons','registration_price_state',
             'registration_growth_a_state','registration_growth_b_state','registration_price_age_bd',
             *(name for name in jq_reverse_dcf.COLUMNS if name in result),
+            *(name for name in jq_valuation.COLUMNS if name in result),
         )}, ensure_ascii=False, indent=2), flush=True)
         return 0
     if phase == 'cache-audit':

@@ -4,7 +4,7 @@ J-Quants API V2 Standard のデータから、日本株の登録候補を **A（
 
 | コード | 登録候補の判定 | 基礎データと旧方式比較 |
 |---|---|---|
-| `1.7.0` | `JQ-UNIVERSE-AB-2.2` | `JQ-STD-CORRECTED-1.4` |
+| `1.8.0` | `JQ-UNIVERSE-AB-2.3` | `JQ-STD-CORRECTED-1.4` |
 
 [操作と仕様の索引](docs/スクリーニング仕様マニュアル.md) · [A・Bの条件と配点](docs/JQuants_Universe_AB_Implementation.md) · [バックテスト](docs/JQuants_Backtest_IC.md) · [変更履歴](CHANGELOG.md)
 
@@ -26,6 +26,20 @@ python runner.py
 | 4 | 収集状況と前回の更新状態を確認 | なし |
 | 5 | 収集・再分析・信用診断などの詳細メニューを開く | 操作により異なる |
 | q | 終了 | なし |
+
+### 参考価値と選定の偏りを確認する（v1.8.0）
+
+通常の更新で、配当割引・残余利益・DCFの参考値と選定の監査表を保存します。無配でも残余利益やDCFを試算できます。金融業は別表で評価します。新しい価格試算は順位に使いません。Aの採点には3期の簡易FCFの中央値を使い、PBR・FCF・下落耐性の欠測時は他の項目に配点を移しません。
+
+```powershell
+# 保存済みの全銘柄を評価し、選定の偏りを確認（API通信なし）
+python runner.py --phase valuation
+
+# 銘柄別の前提と価格を確認（1234は対象コードに変更）
+python runner.py --phase valuation --code 1234
+```
+
+`output_standard/valuation/<診断ID>/` の `valuation.md` で候補の試算、`screening_audit.md` で配当・業種・規模別の分布を確認できます。保存済みの順位は維持します。新しい採点を適用するには通常の更新か `--phase analyze` を使用してください。[計算方法・個別設定・検証結果](docs/JQuants_Valuation_Audit.md)
 
 ### 逆DCFで株価に見合う成長率を調べる（v1.7.0）
 
@@ -88,6 +102,8 @@ if (-not (Test-Path -LiteralPath .\api.ini)) {
 |---|---|
 | 順位、採点根拠、懸念点、信用需給 | `report_registration_top10.md` |
 | 逆DCFの前提、要求成長率、感応度、未評価理由 | `reverse_dcf.csv`（有効時） |
+| 参考価値と計算根拠、金融業の別表 | `valuation.md`、`valuation.csv`、`financial_valuations.csv` |
+| 配当・規模・業種別の条件通過状況、情報締切、欠測 | `screening_audit.md`、`screening_audit.json` |
 | 正式適格の全件と上位（既定10件） | `registration_candidates_a.csv`、`top_registration_a.csv` と各B版 |
 | B参考の全件と表示分 | `registration_reference_b.csv`、`top_registration_reference_b.csv` |
 | 保留・入力不足・市場による対象外 | `registration_review.csv`、`screening_unavailable.csv`、`scope_excluded.csv` |
