@@ -118,12 +118,16 @@ def _load_standard_prices(code: str, store: Any, snapshot: dict,
 
 
 def _entry_reference_date(prices: pd.DataFrame, context: dict) -> Optional[datetime.date]:
-    possible = prices.loc[prices["date"] > context["asof"], "date"]
-    if context["next_trade_date"] is not None:
-        possible = possible[possible >= context["next_trade_date"]]
-    if context["available_after"] is not None:
-        possible = possible[possible.map(lambda day: datetime.datetime.combine(day, datetime.time(9), JST)
-                                        > context["available_after"])]
+    cutoff = context["available_after"]
+    earliest = context["asof"] + datetime.timedelta(days=1)
+    if cutoff is not None:
+        after_open = cutoff.time() >= datetime.time(9)
+        earliest = max(earliest, cutoff.date() + datetime.timedelta(days=int(after_open)))
+    declared = context["next_trade_date"]
+    if declared is not None and declared >= earliest:
+        # A missing declared session must not shift the whole window forward.
+        return declared if prices["date"].eq(declared).any() else None
+    possible = prices.loc[prices["date"] >= earliest, "date"]
     return possible.iloc[0] if len(possible) else None
 
 
@@ -231,33 +235,31 @@ def _window_return(sessions_from_entry: pd.DataFrame, horizon: int) -> tuple[Opt
 def _window_path_metrics(prices: pd.DataFrame, entry_date: datetime.date, horizon: int) -> dict:
     """Compute MAE, MFE, and external-bot 2-day SMA50-below exit approximation."""
     out = {"mae": None, "mfe": None, "sma50_exit_ret": None, "exit_date": None}
-    sub = prices[prices["date"] >= entry_date]
-    if len(sub) <= horizon:
+    pos = prices["date"].searchsorted(entry_date)
+    if pos + horizon >= len(prices) or prices["date"].iloc[pos] != entry_date:
         return out
-    window = sub.iloc[:horizon + 1]
-    closes = pd.to_numeric(window["close"], errors="coerce")
+    # Include the SMA50 lookback, but never adjust for events after this exit.
+    start = max(0, pos - 49)
+    history = prices.iloc[start:pos + horizon + 1]
+    if "raw_close" in history:
+        all_closes = history["raw_close"].to_numpy(dtype=float, copy=True)
+        factors = history["factor"].to_numpy(dtype=float)
+        # A factor applies only to closes strictly before its ex-date.
+        all_closes[:-1] *= np.cumprod(factors[1:][::-1])[::-1]
+    else:
+        all_closes = pd.to_numeric(history["close"], errors="coerce").to_numpy(dtype=float)
+    closes = all_closes[pos - start:]
     if not np.isfinite(closes).all() or (closes <= 0).any():
         return out
-    rel = closes / closes.iloc[0] - 1.0
-    out["mae"] = float(rel.iloc[1:].min())
-    out["mfe"] = float(rel.iloc[1:].max())
-    out["exit_date"] = window.iloc[-1]["date"]
+    rel = closes / closes[0] - 1.0
+    out["mae"] = float(rel[1:].min())
+    out["mfe"] = float(rel[1:].max())
+    out["exit_date"] = history["date"].iloc[-1]
     # External bot daily EXIT proxy: 2 consecutive closes strictly below SMA50
-    all_closes = pd.to_numeric(prices["close"], errors="coerce")
-    sma50 = all_closes.rolling(50, min_periods=50).mean()
-    entry_idx = window.index[0]
-    pos = prices.index.get_loc(entry_idx)
-    if isinstance(pos, int) and pos + horizon < len(prices):
-        exit_ret = float(rel.iloc[-1])
-        for step in range(2, horizon + 1):
-            cur_i = pos + step
-            prev_i = cur_i - 1
-            if (np.isfinite(sma50.iloc[cur_i]) and np.isfinite(sma50.iloc[prev_i])
-                    and all_closes.iloc[cur_i] < sma50.iloc[cur_i]
-                    and all_closes.iloc[prev_i] < sma50.iloc[prev_i]):
-                exit_ret = float(all_closes.iloc[cur_i] / all_closes.iloc[pos] - 1.0)
-                break
-        out["sma50_exit_ret"] = exit_ret
+    sma50 = pd.Series(all_closes).rolling(50, min_periods=50).mean().to_numpy()
+    below = closes[1:] < sma50[pos - start + 1:]
+    exits = np.flatnonzero(below[:-1] & below[1:])
+    out["sma50_exit_ret"] = float(rel[exits[0] + 2] if len(exits) else rel[-1])
     return out
 
 
@@ -268,6 +270,8 @@ def _forward_return_business_days(
     if prices is None:
         return None
     sub = prices[prices["date"] >= entry_date] if entry_date is not None else prices[prices["date"] > asof]
+    if entry_date is not None and (sub.empty or sub["date"].iloc[0] != entry_date):
+        return None
     return _window_return(sub, horizon)[0]
 
 
@@ -450,6 +454,11 @@ def run_single_snapshot(
     df = pd.read_csv(master_csv, encoding="utf-8-sig", dtype={"code": str}, usecols=lambda c: c in inputs)
     if "code" not in df.columns:
         raise ValueError("master_csv に code 列がありません (flatten 後の CSV を渡してください)")
+    df["code"] = df["code"].fillna("").str.strip()
+    df = df[df["code"] != ""].drop_duplicates()
+    conflicts = df.loc[df["code"].duplicated(), "code"]
+    if not conflicts.empty:
+        raise ValueError("Conflicting screening rows for code: " + conflicts.iloc[0])
     if df.empty:
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
 
@@ -469,9 +478,7 @@ def run_single_snapshot(
 
     rows: List[Dict[str, Any]] = []
     for _, r in df.iterrows():
-        code = str(r.get("code") or "").strip()
-        if not code:
-            continue
+        code = r["code"]
         if price_cache is not None and code in price_cache:
             prices = price_cache[code]
         else:
@@ -532,9 +539,7 @@ def run_single_snapshot(
     eligible_columns = [f"registration_{route}_eligible" for route in ("a", "b")
                         if f"registration_{route}_eligible" in df.columns]
     snap_cols = list(dict.fromkeys(snap_cols + eligible_columns))
-    snap = df[snap_cols].copy()
-    snap["code"] = snap["code"].astype(str).str.strip()
-    merged = fwd.merge(snap, on="code", how="left")
+    merged = fwd.merge(df[snap_cols], on="code", how="left", validate="one_to_one")
 
     ic_rows: List[Dict[str, Any]] = []
     for sc in merge_cols:

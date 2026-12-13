@@ -50,9 +50,11 @@ import jq_universe_report
 import jq_screening_workflow
 import jq_screening_ui
 
-LOGIC_VERSION = 'JQ-STD-CORRECTED-1.3'
+LOGIC_VERSION = 'JQ-STD-CORRECTED-1.4'
 REGISTRATION_LOGIC_VERSION = jq_universe.UNIVERSE_LOGIC_VERSION
-CODE_VERSION = '1.6.0'
+CODE_VERSION = '1.6.1'
+SHORT_HISTORY_DAYS = 90
+SHORT_ENDPOINT = 'markets/short-sale-report'
 CACHE_SCHEMA = 'jq-standard-raw-v1'
 JST = dt.timezone(dt.timedelta(hours=9))
 BASE_URL = 'https://api.jquants.com/v2'
@@ -2874,7 +2876,7 @@ def collect(client: Client, budget: int, force: bool=False, only_codes: Optional
             if not required_errors:
                 for kind, endpoint, params in [
                     ('margin', 'markets/margin-interest', {'code': api, 'from': str(t-dt.timedelta(days=90)), 'to': str(t)}),
-                    ('short', 'markets/short-sale-report', {'code': api, 'disc_date_from': str(t-dt.timedelta(days=90)), 'disc_date_to': str(t)}),
+                    ('short', SHORT_ENDPOINT, {'code': api, 'disc_date_from': str(t-dt.timedelta(days=SHORT_HISTORY_DAYS)), 'disc_date_to': str(t)}),
                 ]:
                     try:
                         bundle = client.fetch(endpoint, params)
@@ -3004,7 +3006,8 @@ def merge_daily_rows(old: list[dict], new: list[dict], kind: str) -> list[dict]:
     elif kind=='summary':
         key=lambda r:(str(r.get('Code')),str(r.get('DiscNo')) if r.get('DiscNo') else digest(r))
     elif kind=='earnings':key=lambda r:(str(r.get('Code')),str(r.get('PubDate')),str(r.get('FQName')),str(r.get('FYE')))
-    elif kind=='short':key=lambda r:(str(r.get('Code')),str(r.get('DiscDate')),str(r.get('CalcDate')),str(r.get('SSName')),str(r.get('FundName')))
+    # Preserve conflicting ratios at the same instant for _short_positions.
+    elif kind=='short':key=lambda r:tuple(str(r.get(k)) for k in ('Code','DiscDate','DiscTime','CalcDate','SSName','FundName','ShrtPosToSO'))
     else:key=lambda r:digest(r)
     merged={key(r):r for r in old}
     for row in new:
@@ -3033,6 +3036,154 @@ def screening_master_records(rows: list[dict], snap: dict) -> list[dict]:
             row.update(instrument_type='out_of_scope',
                        master_reason='tokyo_pro_market' if row['Mkt'] == '0105' else 'outside_saved_scope')
     return records
+
+
+def _short_sessions(calendar_rows: list[dict], asof: dt.date) -> set[str]:
+    """Require the entire calendar, including holidays, before certifying coverage."""
+    start = asof - dt.timedelta(days=SHORT_HISTORY_DAYS)
+    days = {}
+    for row in calendar_rows:
+        day = date(row.get('Date'))
+        if day and start <= day <= asof:
+            days[day] = str(row.get('HolDiv'))
+    if len(days) != SHORT_HISTORY_DAYS + 1 or days.get(asof) not in ('1', '2'):
+        return set()
+    return {str(day) for day, kind in days.items() if kind in ('1', '2')}
+
+
+def _read_short_bundle(store: Store, ref: Optional[str]) -> dict:
+    if not ref:
+        return {'status': 'not_collected', 'rows': []}
+    try:
+        bundle = store.get(ref)
+        if (isinstance(bundle, dict) and isinstance(bundle.get('rows'), list)
+                and all(isinstance(row, dict) for row in bundle['rows'])):
+            return bundle
+    except (DataError, OSError, ValueError):
+        pass
+    return {'status': 'cache_invalid', 'rows': []}
+
+
+def _short_covered_dates(bundle: dict, api_code: str, required: set[str]) -> set[str]:
+    # A pre-1.6.1 merged 'complete' flag only meant *some* daily calls succeeded.
+    # Only an original code-range response or explicit per-day evidence is usable.
+    if bundle.get('status') not in ('complete', 'partial_daily_only'):
+        return set()
+    if bundle.get('coverage_code') == api_code:
+        dates = bundle.get('verified_disc_dates')
+        if isinstance(dates, list):
+            return required.intersection(d for d in dates if isinstance(d, str))
+    params = bundle.get('params')
+    if (bundle.get('status') == 'complete' and bundle.get('endpoint') == SHORT_ENDPOINT
+            and isinstance(params, dict) and params.get('code') == api_code):
+        start, end = date(params.get('disc_date_from')), date(params.get('disc_date_to'))
+        if start and end:
+            return {d for d in required if str(start) <= d <= str(end)}
+    return set()
+
+
+def _short_positions(rows: list[dict], api_code: str, required: set[str],
+                     cutoff: Optional[dt.datetime]=None) -> tuple[list[dict], list[float], set[str]]:
+    """Resolve the latest disclosure per holder without relying on response order."""
+    visible, latest, invalid = [], {}, set()
+    for row in rows:
+        day = str(row.get('DiscDate') or '')
+        if day not in required:
+            if date(day) is None:
+                invalid.update(required)
+            continue
+        published = published_at(row)
+        if published is None:
+            invalid.add(day)
+            continue
+        if cutoff is not None and published > cutoff:
+            continue
+        visible.append(row)
+        holder = (str(row.get('SSName') or '').strip(), str(row.get('FundName') or '').strip())
+        calc, ratio = date(row.get('CalcDate')), number(row.get('ShrtPosToSO'))
+        if (not holder[0] or str(row.get('Code') or '').strip().upper() != api_code
+                or calc is None or calc > published.date() or ratio is None or not 0 <= ratio <= 1):
+            invalid.add(day)
+            continue
+        key = (calc, published)
+        previous = latest.get(holder)
+        if previous is None or key > previous[0]:
+            latest[holder] = (key, {ratio})
+        elif key == previous[0]:
+            previous[1].add(ratio)
+    active = []
+    for (_, published), ratios in latest.values():
+        if len(ratios) != 1:
+            invalid.add(str(published.date()))
+            continue
+        ratio = next(iter(ratios))
+        if ratio >= .005:
+            active.append(ratio)
+    return visible, active, invalid
+
+
+def _refresh_short_reports(client: Client, symbols: dict, allowed: dict, required: set[str],
+                           overlap_start: dt.date, progress: Any) -> None:
+    """Repair missing disclosure dates once across all symbols, independent of price clocks."""
+    if not required or not symbols:
+        return
+    store = client.store
+    codes = {code: api for api, code in allowed.items() if code in symbols}
+    previous, coverage = {}, {}
+    requested = {d for d in required if d >= str(overlap_start)}
+    for code, api in codes.items():
+        old = _read_short_bundle(store, symbols[code].get('short'))
+        coverage[code] = _short_covered_dates(old, api, required)
+        requested.update(required - coverage[code])
+        previous[code] = old['rows']
+
+    new_rows: dict[str, list[dict]] = {}
+    successful: set[str] = set()
+    refs = []
+    for index, day in enumerate(sorted(requested), 1):
+        if progress is not None:
+            progress.update(phase='機関空売りの履歴確認 '+day, total=len(requested), completed=index-1)
+        try:
+            blob = client.fetch(SHORT_ENDPOINT, {'disc_date': day})
+        except AuthError as exc:
+            if '401' in str(exc):
+                raise
+            break  # No permission for this optional endpoint.
+        except CollectionError as exc:
+            if 'daily_self_quota_reached' in str(exc):
+                raise
+            LOG.warning('[空売り報告取得失敗] %s: %s', day, exc)
+            continue
+        rows = blob.get('rows')
+        if (blob.get('status') != 'complete' or not isinstance(rows, list)
+                or any(not isinstance(row, dict) or not str(row.get('Code') or '').strip()
+                       or row.get('DiscDate') != day for row in rows)):
+            continue
+        successful.add(day)
+        refs.append(store.put(blob))
+        for row in rows:
+            code = allowed.get(str(row['Code']).strip().upper())
+            if code in symbols:
+                new_rows.setdefault(code, []).append(row)
+    if requested - successful:
+        LOG.warning('[機関空売り] 未確認の公表日 %s。保留・加点には使用しません', sorted(requested - successful))
+    observed = now_jst().isoformat()
+    for code, api in codes.items():
+        # A successful empty response also supersedes an earlier observation.
+        # Failed rechecks invalidate that date until it can be retried.
+        retained = coverage[code] - requested
+        verified = retained | successful
+        old_rows = [r for r in previous[code] if str(r.get('DiscDate')) in retained]
+        rows = merge_daily_rows(old_rows, new_rows.get(code, []), 'short')
+        _, _, invalid = _short_positions(rows, api, required)
+        verified.difference_update(invalid)
+        symbols[code]['short'] = store.put({
+            'status': 'complete' if verified == required else 'partial_daily_only',
+            'coverage_code': api, 'verified_disc_dates': sorted(verified),
+            'missing_disc_dates': sorted(required - verified),
+            'rows': rows,
+            'collected_at': observed, 'provenance': 'verified_short_disclosure_dates',
+            'parent_ref': symbols[code].get('short'), 'update_raw_refs': refs})
 
 
 def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
@@ -3067,26 +3218,14 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
         start=min(from_date,latest_start) if from_date is not None else latest_start
         end=now_jst().date()
         data={c:{k:bundle_rows(store,item.get(k)) for k in ('prices','summary','earnings')} for c,item in symbols.items()}
-        short_had_complete={}
         for c,item in symbols.items():
             data[c]['earnings']=observed_earnings_rows(store.get(item['earnings'])) if item.get('earnings') else []
-            if item.get('short'):
-                try:
-                    sb=store.get(item['short'])
-                    st=sb.get('status') if isinstance(sb,dict) else None
-                    short_had_complete[c]=(st=='complete')
-                    data[c]['short']=list(sb.get('rows',[])) if st in ('complete','partial_daily_only') else []
-                except (DataError,OSError,ValueError):
-                    short_had_complete[c]=False
-                    data[c]['short']=[]
-            else:
-                short_had_complete[c]=False
-                data[c]['short']=[]
-        sessions=trading_sessions(bundle_rows(store,snap['globals']['calendar']))
+        calendar_rows=bundle_rows(store,snap['globals']['calendar'])
+        sessions=trading_sessions(calendar_rows)
         if t < fallback and symbols:raise CollectionError('update_price_date_would_move_backwards')
+        _refresh_short_reports(client, symbols, allowed, _short_sessions(calendar_rows, t), start, progress)
         d=start;raw_update_refs=[]
         fresh_closes={}
-        short_updated_any=False
         if progress is not None:
             progress.update(phase='価格・財務の日付更新', total=(end-start).days+1, completed=0, code=None)
         while d<=end:
@@ -3107,25 +3246,6 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
                             fresh_closes[c]=number(raw.get('C'))
                 for c, batch in grouped.items():
                     data[c][kind]=merge_daily_rows(data[c][kind], batch, kind)
-            # Optional daily refresh of institutional short-sale reports so cached
-            # short observations never stagnate after initial collection.
-            if d<=t and pd.Timestamp(d) in sessions:
-                try:
-                    sblob=client.fetch('markets/short-sale-report',{'disc_date':str(d)})
-                    if sblob.get('status')=='complete':
-                        short_updated_any=True
-                        raw_update_refs.append(store.put(sblob))
-                        sgrouped: dict[str, list[dict]] = {}
-                        for raw in sblob['rows']:
-                            c=allowed.get(str(raw.get('Code') or '').strip().upper())
-                            if c in data:
-                                sgrouped.setdefault(c, []).append(raw)
-                        for c, batch in sgrouped.items():
-                            data[c]['short']=merge_daily_rows(data[c]['short'], batch, 'short')
-                except (AuthError, CollectionError, KeyError, AssertionError) as exc:
-                    if isinstance(exc, AuthError) and '401' in str(exc):
-                        raise
-                    LOG.debug('[空売り報告更新スキップ] %s: %s', d, exc)
             LOG.info('日付更新 %s',d)
             if progress is not None:progress.update(completed=(d-start).days+1)
             d+=dt.timedelta(days=1)
@@ -3139,13 +3259,6 @@ def update_daily(client: Client, from_date: Optional[dt.date]=None, *,
                 rows=content[kind]
                 snap['symbols'][c][kind]=store.put({'status':'complete','rows':rows,'collected_at':observed,
                     'provenance':'prior_full_history_plus_complete_date_updates','parent_ref':symbols[c].get(kind),
-                    'update_raw_refs':raw_update_refs})
-            if short_updated_any:
-                short_status='complete' if short_had_complete.get(c) else 'partial_daily_only'
-                short_prov=('prior_short_history_plus_complete_date_updates'
-                            if short_had_complete.get(c) else 'daily_updates_only_without_initial_90d_history')
-                snap['symbols'][c]['short']=store.put({'status':short_status,'rows':content['short'],'collected_at':observed,
-                    'provenance':short_prov,'parent_ref':symbols[c].get('short'),
                     'update_raw_refs':raw_update_refs})
             snap['symbols'][c].update(checked_price_date=str(t),collected_at=observed,
                                      financial_checked_through=observed,earnings_checked_through=observed)
@@ -3180,7 +3293,8 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
                    asof: dt.date, cutoff: dt.datetime, regime: dict, cfg: Config,
                    next_trade: Optional[dt.date], global_issues: list[str],
                    calendar_rows: Optional[list[dict]]=None,
-                   valuation_rows: Optional[dict]=None) -> tuple[dict,list[dict]]:
+                   valuation_rows: Optional[dict]=None,
+                   short_sessions: Optional[set[str]]=None) -> tuple[dict,list[dict]]:
     r={**m,**regime,'price_asof_date':str(asof),'information_cutoff':cutoff.isoformat(),
        'logic_version':LOGIC_VERSION,'code_version':CODE_VERSION,'financial_data_mode':'summary_only',
        'structural_limitations':['summary_only','gross_margin_not_in_model','current_ratio_not_in_model'],
@@ -3346,34 +3460,22 @@ def analyze_symbol(m: dict, item: dict, store: Store, sessions: pd.DatetimeIndex
     r.update(margin_diagnostic(margin_bundle,cutoff,expected_code=m['api_code'],
                               price_asof_date=asof,calendar_rows=calendar_rows,
                               price_rows=raw_price_rows))
-    try:
-        short=store.get(item['short']) if item.get('short') else {}
-        if not isinstance(short, dict):
-            short={'status':'cache_invalid','rows':[]}
-    except (DataError,OSError,ValueError):
-        short={'status':'cache_invalid','rows':[]}
-    short_rows=short.get('rows',[]) if short.get('status') in ('complete','partial_daily_only') else []
-    visible_shorts=[x for x in short_rows if published_at(x) is not None and published_at(x)<=cutoff]
-    # Aggregate latest observed reportable position per (SSName, FundName) holder
-    latest_by_holder={}
-    for x in visible_shorts:
-        holder=(str(x.get('SSName') or '').strip(), str(x.get('FundName') or '').strip())
-        if not holder[0]:
-            continue
-        k=(str(x.get('CalcDate') or ''), str(x.get('DiscDate') or ''))
-        prev=latest_by_holder.get(holder)
-        if prev is None or k>=prev[0]:
-            latest_by_holder[holder]=(k, x)
-    active_ratios=[]
-    for _, x in latest_by_holder.values():
-        ratio=number(x.get('ShrtPosToSO'))
-        # Positions below the 0.5% reporting threshold are exit notices in JPX disclosures.
-        if ratio is not None and ratio>=0.005:
-            active_ratios.append(ratio)
-    r.update(short_report_status=short.get('status','not_collected'),short_report_event_count=len(visible_shorts),
+    short=_read_short_bundle(store,item.get('short'))
+    if short_sessions is None:
+        short_sessions=_short_sessions(calendar_rows or [],asof)
+    verified=_short_covered_dates(short,m['api_code'],short_sessions)
+    visible_shorts,active_ratios,invalid=_short_positions(short['rows'],m['api_code'],short_sessions,cutoff)
+    verified.difference_update(invalid)
+    coverage_ok=bool(short_sessions and verified==short_sessions and short.get('status')=='complete')
+    short_status=short.get('status','not_collected')
+    if short_status=='complete' and not coverage_ok:
+        short_status='coverage_unverified'
+    r.update(short_report_status=short_status,short_report_event_count=len(visible_shorts),
+             short_report_coverage_complete=coverage_ok,
+             short_report_missing_sessions=len(short_sessions-verified) if short_sessions else None,
              short_total_balance=None,short_selling_change_rate=None,
-             short_report_observed_ratio_sum=sum(active_ratios) if visible_shorts else None,
-             short_report_active_holders=len(active_ratios) if visible_shorts else 0,
+             short_report_observed_ratio_sum=math.fsum(active_ratios) if coverage_ok and visible_shorts else None,
+             short_report_active_holders=len(active_ratios) if coverage_ok else None,
              short_report_last_date=max((x.get('DiscDate','') for x in visible_shorts),default=None))
     r['benchmark_input_valid']=bool(not r['common_issues'] and r['ps'] is not None and r['ps']>0
                                   and r['S33'] in SECTORS and current.get('currency')=='JPY'
@@ -3491,7 +3593,10 @@ def attach_registration(records: list[dict], store: Store, snap: dict, cfg: Conf
         row['registration_b_reference_rank'] = None
     for position,row in enumerate(references,1):
         row['registration_b_reference_rank'] = position
+    short_coverage=Counter(r.get('short_report_coverage_complete') for r in records)
     return {**context, 'registration_margin_reference_date':str(reference_date) if reference_date else None,
+            'institutional_short_coverage':{'complete_count':short_coverage[True],
+                                            'unverified_count':short_coverage[False]},
             'registration_logic_version':REGISTRATION_LOGIC_VERSION,
             'legacy_logic_version':LOGIC_VERSION, 'registration_rules':asdict(rules),
             'registration_rules_hash':digest(asdict(rules)),
@@ -3531,6 +3636,7 @@ def score_snapshot(store: Store, snap: dict, cfg: Config, asof: Optional[dt.date
     if snap.get('status')=='incomplete':global_issues.append('snapshot_incomplete')
     calrows=bundle_rows(store,globals.get('calendar'))
     sessions=trading_sessions(calrows) if calrows else pd.DatetimeIndex([])
+    short_sessions=_short_sessions(calrows,t)
     if len(sessions)==0 or pd.Timestamp(t) not in sessions:global_issues.append('calendar_missing_or_asof_invalid')
     entry_clock=max(information,entry_after) if entry_after is not None else information
     next_trade=next_trading_open(sessions,entry_clock)
@@ -3552,7 +3658,7 @@ def score_snapshot(store: Store, snap: dict, cfg: Config, asof: Optional[dt.date
         if m['instrument_type']!='stock':continue
         item=snap.get('symbols',{}).get(m['code'],{})
         try:r,hist=analyze_symbol(m,item,store,sessions,t,information,regime,cfg,next_trade,global_issues,
-                                calendar_rows=calrows,valuation_rows=valuation_rows)
+                                calendar_rows=calrows,valuation_rows=valuation_rows,short_sessions=short_sessions)
         except DataError as e:
             r={**m,**regime,'common_issues':list(global_issues)+[str(e)],'financial_issues':[],'light_issues':[],
                'benchmark_input_valid':False,'annual_comparable':None,'critical_missing_count':None,

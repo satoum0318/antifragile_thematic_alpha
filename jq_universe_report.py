@@ -21,12 +21,16 @@ LABELS = {
     "supply_unassessed": "信用需給は未評価", "price_condition": "価格の条件待ち",
     "momentum_wait": "モメンタムの条件待ち", "momentum_unknown": "モメンタム未評価",
     "short_evidence_missing": "信用売残の根拠不足", "growth_below_threshold": "成長条件未達",
+    "growth_unavailable": "成長指標の不足", "forward_np_change": "採点用予想成長率",
+    "op_income_yoy_pct": "通期営業利益の前年比",
     "score_components_unavailable": "点数に必要な情報が不足",
     "short_balance_not_positive": "信用売残が正の値ではない",
     "short_balance_to_volume_below_threshold": "出来高に対する信用売残が条件未達",
     "short_balance_not_accumulating": "信用売残の積み上がりを未確認",
     "yutai_cross_suspected_general_short_dominant": "一般信用売残偏重（優待クロス疑い・制度売残で再評価）",
     "institutional_short_report_observed": "機関投資家の空売り残高報告あり（公表対象観測値）",
+    "institutional_short_coverage_incomplete": "機関空売りの履歴未確認（保留・加点に使用せず）",
+    "margin_short_breakdown_mismatch": "信用売残の総数と一般・制度の内訳が不一致",
     "below_sma50_2d_external_bot_exit": "2営業日連続SMA50割れ（外部Bot日足EXIT相当・要注意）",
     "high_intraday_stop_risk_atr": "日次ATR14>=5%（場中ストップ耐性に注意）",
     "high_volatility_risk_off_wait": "市場risk_off時の超高ボラ保留",
@@ -55,6 +59,7 @@ LABELS = {
     "short_balance_growth_with_nonnegative_price_return": "売残増と株価の横ばい・上昇（株価基準日までの21営業日）",
     "sales_cagr": "売上成長率", "return_63d": "63営業日の株価変化",
     "return_rel_topix_63d": "63営業日のTOPIX相対変化", "turnover_persistence": "売買代金の持続性",
+    "short_balance": "信用売残の株数", "short_to_volume_20bd": "信用売残と20日平均出来高の比",
     "short_change_pct": "信用売残の変化率",
     "available": "確認可能", "unavailable": "未評価", "unknown": "未評価",
     "not_collected": "未取得", "no_rows": "該当する信用残なし",
@@ -218,8 +223,19 @@ def _change(margin: dict, n: int, side: str) -> str:
 
 
 def _growth(record: dict, lane: str) -> str:
-    return (f"{_label(record.get(f'registration_growth_{lane}_state'))} / "
-            f"3年売上CAGR {_percent(record.get('sales_cagr'), fraction=True)}")
+    evidence = record.get(f"registration_growth_{lane}_evidence") or {}
+    values = evidence.get("values") or {}
+    state = evidence.get("state", record.get(f"registration_growth_{lane}_state"))
+    sales = values.get("sales_cagr", record.get("sales_cagr"))
+    text = f"{_label(state)} / 3年売上CAGR {_percent(sales, fraction=True)}"
+    if "forward_growth_basis" in evidence:
+        basis = {"forward_np_change": "純利益", "forward_op_change": "営業利益",
+                 "forward_op_change_special_profit_adjusted": "営業利益・特別利益補正"}.get(
+            evidence["forward_growth_basis"], "根拠未確認")
+        # The stored value uses this key even when the evaluator selected operating profit.
+        rate = _percent(values.get("forward_np_change"), fraction=True)
+        text += f" / 採点用予想成長率 {rate}（{basis}）"
+    return text
 
 
 def _table(lines: list[str], headers: list[str], rows: list[list]) -> None:
@@ -241,32 +257,50 @@ def _eval_per_and_basis(record: dict) -> tuple[Any, str]:
     return val, basis
 
 
-def _financial_table(lines: list[str], candidates: list[dict]) -> None:
+def _revision(record: dict, evidence: dict) -> str:
+    if "revision_basis" in evidence:
+        basis = {"forecast_op_revision_rate": "営業利益", "forecast_revision_rate": "純利益"}.get(
+            evidence["revision_basis"])
+        if not basis:
+            return "補正なし"
+        revision = f"{basis} {_percent(evidence.get('revision_rate'), fraction=True)}（成長点補正）"
+    else:
+        # Older results did not record the adjustment basis. Show the observation only.
+        revision = "純利益 " + _percent(record.get("forecast_revision_rate"), fraction=True)
+    if record.get("previous_guidance_disclosed"):
+        revision += "（前回 " + str(record["previous_guidance_disclosed"]) + "）"
+    return revision
+
+
+def _financial_table(lines: list[str], candidates: list[dict], lane: str) -> None:
     rows = []
     for record in candidates:
+        evidence = record.get(f"registration_growth_{lane}_evidence") or {}
+        values = evidence.get("values") or {}
         annual = record.get("financial_asof") or "期末不明"
         target = record.get("guidance_target") or "期末不明"
-        interim = _percent(record.get("interim_op_income_yoy_pct"))
+        annual_op = values.get("op_income_yoy_pct", record.get("op_income_yoy_pct"))
+        interim_op = evidence.get("interim_op_income_yoy_pct", record.get("interim_op_income_yoy_pct"))
+        interim = _percent(interim_op)
         if record.get("interim_period_end"):
             interim += (f"（{_label(record.get('interim_period_type') or '累計')} "
                         f"{record.get('interim_period_start') or '開始日不明'}～{record['interim_period_end']}）")
-        if record.get("interim_op_income_yoy_pct") is None and record.get("interim_comparison_status"):
+        if interim_op is None and record.get("interim_comparison_status"):
             interim += " " + _label(record["interim_comparison_status"])
-        revision = _percent(record.get("forecast_revision_rate"), fraction=True)
-        if record.get("previous_guidance_disclosed"):
-            revision += "（前回 " + str(record["previous_guidance_disclosed"]) + "）"
+        if "interim_op_income_yoy_pct" in evidence:
+            interim += "（成長点補正）" if interim_op is not None else "（補正なし）"
         eval_per, basis = _eval_per_and_basis(record)
         cap_source = {"jquants_valuation_treasury_excluded": "valuation・自己株控除後",
                       "jquants_daily": "日足時価総額", "disclosed_shares_proxy": "開示株数から推計"}.get(
             record.get("market_cap_source"), "未評価")
-        rows.append([record.get("code"), f"{_percent(record.get('op_income_yoy_pct'))}（{annual}期）", interim,
+        rows.append([record.get("code"), f"{_percent(annual_op)}（{annual}期）", interim,
                      f"{_percent(record.get('forward_np_change'), fraction=True)}（{target}期）",
-                     _percent(record.get("forward_op_change"), fraction=True), revision,
+                     _percent(record.get("forward_op_change"), fraction=True), _revision(record, evidence),
                      f"実績 {annual}期 {_fmt(record.get('per_actual'))} / 予想 {target}期 {_fmt(record.get('per_forward'))}",
                      f"{_fmt(record.get('pbr'))} / {_percent(record.get('roe'), fraction=True)} / {_percent(record.get('fcf_yield'), fraction=True)}",
                      f"{_fmt(eval_per)}（{basis}、{cap_source}）"])
-    _table(lines, ["コード", "通期営業利益・前年比（採点）", "直近累計営業利益・前年同期比（参考）",
-                   "会社予想純利益・前期実績比（採点）", "会社予想営業利益・前期比", "同一年度の前回公表予想比",
+    _table(lines, ["コード", "通期営業利益・前年比（採点）", "直近累計営業利益・前年同期比",
+                   "会社予想純利益・前期実績比", "会社予想営業利益・前期実績比", "同一年度の前回公表予想比",
                    "実績・会社予想PER（倍）", "PBR / ROE / FCF利回り", "採点用PER（倍）・時価総額基準"], rows)
 
 
@@ -278,15 +312,18 @@ def _bot_alignment_table(lines: list[str], candidates: list[dict]) -> None:
         pos = ("2日連続EXIT相当(SMA50割)" if exit2d is True
                else "2日連続LONG相当(SMA50&200上)" if long2d is True
                else "中立/未成立" if long2d is False else "未評価")
+        supply = record.get("registration_supply_evidence") or {}
+        inst_ratio = supply.get("institutional_short_ratio_sum", record.get("short_report_observed_ratio_sum"))
+        inst = _percent(inst_ratio, fraction=True)
+        if inst_ratio is not None and record.get("short_report_active_holders"):
+            inst += f" ({record['short_report_active_holders']}社)"
         rows.append([
             record.get("code"), record.get("sector") or "業種不明",
             _percent(record.get("distance_from_ma50"), fraction=True),
             _percent(record.get("distance_from_ma200"), fraction=True),
             _percent(record.get("atr_14_pct"), fraction=True),
             _percent(record.get("vol_annual_20d"), fraction=True),
-            pos,
-            _percent(record.get("short_report_observed_ratio_sum"), fraction=True)
-            + (f" ({record.get('short_report_active_holders')}社)" if record.get("short_report_active_holders") else ""),
+            pos, inst,
         ])
     _table(lines, ["コード", "業種", "MA50乖離", "MA200乖離", "日次ATR14%", "年率ボラ20d",
                    "日足SMA50/200参考位置（外部Bot整合）", "機関空売り観測合計"], rows)
@@ -305,10 +342,11 @@ def _sector_concentration_note(lines: list[str], candidates: list[dict]) -> None
     lines.append("")
 
 
-def _credit_window(margin: dict, n: int) -> str:
+def _credit_window(margin: dict, n: int, *, show_std: bool = False) -> str:
+    std = f"制度売 {_change(margin, n, 'std_short')} / " if show_std else ""
     return (f"{margin.get(f'margin_window_start_{n}bd') or '開始日不明'}～{margin.get('margin_reference_date') or '申込日不明'} / "
             f"買 {_change(margin, n, 'long')} / 売 {_change(margin, n, 'short')} / "
-            f"株価 {_metric(margin, f'margin_price_return_{n}bd_pct', digits=1, suffix='%')}")
+            f"{std}株価 {_metric(margin, f'margin_price_return_{n}bd_pct', digits=1, suffix='%')}")
 
 
 def _credit_table(lines: list[str], candidates: list[dict], price_day: str | None) -> None:
@@ -325,11 +363,14 @@ def _credit_table(lines: list[str], candidates: list[dict], price_day: str | Non
         vol_ratio = ("買 " + _metric(margin, "margin_long_to_volume_20bd", digits=2)
                      + " / 売 " + _metric(margin, "margin_short_to_volume_20bd", digits=2))
         supply_ev = record.get("registration_supply_evidence") or {}
-        if supply_ev.get("yutai_cross_suspected"):
+        show_std = supply_ev.get("short_basis") == "standardized_margin_short_yutai_filtered"
+        short_balance = _metric(margin, "margin_short", suffix="株")
+        if show_std:
+            short_balance += "（制度売 " + _metric(margin, "margin_short_std", suffix="株") + "）"
             vol_ratio += "（制度売 " + _metric(margin, "margin_std_short_to_volume_20bd", digits=2) + "）"
         rows.append([
-            record.get("code"), _metric(margin, "margin_long", suffix="株"), _metric(margin, "margin_short", suffix="株"), ratio,
-            _credit_window(margin, 5), _credit_window(margin, 20), vol_ratio,
+            record.get("code"), _metric(margin, "margin_long", suffix="株"), short_balance, ratio,
+            _credit_window(margin, 5, show_std=show_std), _credit_window(margin, 20, show_std=show_std), vol_ratio,
             f"申込 {margin.get('margin_reference_date') or '未評価'} / 公表 {margin.get('margin_pub_date') or '未評価'}"
             f" / 観測 {margin.get('margin_available_at') or '未評価'} / 株価基準 {record.get('price_asof_date') or price_day or '未評価'}", freshness])
     _table(lines, ["コード", "買残", "売残", "買残 / 売残", "5営業日・残高増減と株価", "20営業日・残高増減と株価",
@@ -354,15 +395,26 @@ def _reference_report(lines: list[str], candidates: list[dict], total: int, limi
     overview = []
     for index, record in enumerate(candidates, 1):
         margin = _margin(record)
+        supply = record.get("registration_supply_evidence") or {}
+        use_std = supply.get("short_basis") == "standardized_margin_short_yutai_filtered"
+        # Earlier evaluations stored the total in short_balance even after switching to standardized shares.
+        if use_std:
+            balance = supply.get("std_short_balance", margin.get("margin_short_std"))
+            level = supply.get("short_to_volume_20bd", margin.get("margin_std_short_to_volume_20bd"))
+        else:
+            balance = supply.get("short_balance", margin.get("margin_short"))
+            level = supply.get("short_to_volume_20bd", margin.get("margin_short_to_volume_20bd"))
+        window = supply.get("short_window_bd")
+        change = f"{window}営業日 {_percent(supply.get('short_change_pct'))}" if window else "未評価"
         overview.append([index, record.get("code"), record.get("name"),
                          _fmt(record.get("registration_b_reference_score")) + " / "
                          + _fmt(record.get("registration_b_reference_score_max"), 0),
-                         _growth(record, "b"), _label(record.get("registration_price_state")),
-                         _metric(margin, "margin_short", suffix="株"),
-                         _metric(margin, "margin_short_to_volume_20bd", digits=2),
+                         _growth(record, "b"), _label(record.get("registration_b_price_state") or record.get("registration_price_state")),
+                         ("制度売残 " if use_std else "総売残 ") + _fmt(balance, 0, "株"), _fmt(level), change,
                          _reasons(record.get("registration_b_reference_cautions"))])
-    _table(lines, ["順位", "コード", "銘柄", "参考点", "成長根拠", "価格局面", "信用売残", "売残 / 20日平均出来高", "投資判断前の確認事項"], overview)
-    _financial_table(lines, candidates)
+    _table(lines, ["順位", "コード", "銘柄", "参考点", "成長根拠", "価格局面", "B判定用の信用売残",
+                   "売残 / 20日平均出来高", "判定用売残変化率", "投資判断前の確認事項"], overview)
+    _financial_table(lines, candidates, "b")
     _credit_table(lines, candidates, meta.get("price_asof_date"))
     for record in candidates:
         eval_per, _ = _eval_per_and_basis(record)
@@ -390,6 +442,10 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
              f"A適格 {counts['a']['eligible_count']}件 / B適格 {counts['b']['eligible_count']}件 / 両枠適格 {counts['overlap_count']}件 / 保留のみ {counts['review_count']}件。上限まで候補を水増ししません。", ""]
     if meta.get("global_issues"):
         lines += ["入力全体の確認事項: " + _escape(_reasons(meta["global_issues"])), ""]
+    coverage = meta.get("institutional_short_coverage") or {}
+    unverified = _number(coverage.get("unverified_count"))
+    if unverified is not None and unverified > 0:
+        lines += [f"機関空売りの履歴未確認は{unverified:.0f}件です。該当銘柄では機関空売りによる保留・加点を停止しています。", ""]
     workflow = meta.get("screening_workflow") or {}
     if meta.get("screening_scope"):
         scope_counts = workflow.get("counts") or {}
@@ -441,7 +497,7 @@ def markdown_report(records: list[dict], meta: dict, top: int = 10) -> str:
             ])
         _table(lines, ["順位", "コード", "銘柄", "登録候補点", "成長根拠", "PS / 採点用PER", "価格局面", "信用需給", "旧方式との比較"], overview)
         _sector_concentration_note(lines, candidates)
-        _financial_table(lines, candidates)
+        _financial_table(lines, candidates, lane)
         _bot_alignment_table(lines, candidates)
         lines += ["### 採用根拠と懸念点", ""]
         for record in candidates:

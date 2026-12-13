@@ -12,7 +12,7 @@ from dataclasses import asdict, dataclass, fields
 from numbers import Real
 from typing import Any, Mapping
 
-UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-2.1"
+UNIVERSE_LOGIC_VERSION = "JQ-UNIVERSE-AB-2.2"
 B_REFERENCE_LIMIT = 2
 JST = dt.timezone(dt.timedelta(hours=9))
 
@@ -44,6 +44,11 @@ def _timestamp(value: Any) -> dt.datetime | None:
 
 def _unit(value: float) -> float:
     return max(0., min(1., value))
+
+
+def _at_least(value: float, minimum: float) -> bool:
+    """Allow roundoff at inclusive limits on computed ratios."""
+    return value >= minimum or math.isclose(value, minimum, rel_tol=1e-12)
 
 
 @dataclass(frozen=True)
@@ -240,7 +245,7 @@ def _growth(record: dict, rules: UniverseConfig, route: str, *, special_profit_d
     for key, value in values.items():
         if value is None:
             missing.append("growth_unavailable:" + key)
-        elif value < limits[key] and not math.isclose(value, limits[key], rel_tol=1e-12, abs_tol=0.):
+        elif not _at_least(value, limits[key]):
             failed.append("growth_below_threshold:" + key)
     if not valid:
         missing.append("guidance_unverified_or_unavailable")
@@ -254,15 +259,19 @@ def _growth(record: dict, rules: UniverseConfig, route: str, *, special_profit_d
         notes.append("forward_op_contraction_vs_np_growth")
     contradiction = any(value is not None and value <= 0 for value in values.values()) or (valid and forecast <= 0)
     state = "contradicted" if contradiction else "mixed" if failed else "insufficient" if missing else "confirmed"
-    score = None
+    score = rev_basis = rev_rate = interim_op = None
     if not any(value is None for value in values.values()):
         base = sum(_unit(value / (3 * limits[key])) for key, value in values.items()) / 3
         # Incorporate earnings-revision (PEAD) and interim operating momentum
         # as bounded adjustments when available (zero penalty when missing).
         adj = 0.
         rev_rate = _number(record.get("forecast_op_revision_rate"))
-        if rev_rate is None and not special_profit_distorted:
+        if rev_rate is not None:
+            rev_basis = "forecast_op_revision_rate"
+        elif not special_profit_distorted:
             rev_rate = _number(record.get("forecast_revision_rate"))
+            if rev_rate is not None:
+                rev_basis = "forecast_revision_rate"
         if rev_rate is not None:
             adj += max(-.12, min(.15, rev_rate / .20 * .15))
         interim_op = _number(record.get("interim_op_income_yoy_pct"))
@@ -271,6 +280,7 @@ def _growth(record: dict, rules: UniverseConfig, route: str, *, special_profit_d
         score = _unit(base + adj)
     return {"state": state, "reasons": failed + missing, "missing": missing, "failed": failed,
             "values": values, "thresholds": limits, "unit_score": score,
+            "revision_basis": rev_basis, "revision_rate": rev_rate, "interim_op_income_yoy_pct": interim_op,
             "forward_growth_basis": fwd_basis, "notes": notes}
 
 
@@ -321,8 +331,23 @@ def _supply(record: dict, rules: UniverseConfig) -> dict:
     std_short_level = _metric(record, "margin_std_short_to_volume_20bd")
     long_level = _metric(record, "margin_long_to_volume_20bd")
     short = _metric(record, "margin_short")
+    std_short = _metric(record, "margin_short_std")
+    general_short = _metric(record, "margin_short_neg")
     general_short_pct = _metric(record, "margin_general_short_pct")
-    inst_short_ratio = _number(record.get("short_report_observed_ratio_sum"))
+    metric_reasons = record.get("margin_metric_reasons") or {}
+    if ((isinstance(metric_reasons, dict) and metric_reasons.get("margin_general_short_pct") == "general_short_exceeds_total")
+            or (short is not None and any(v is not None and not 0 <= v <= short for v in (general_short, std_short)))
+            or (short is not None and general_short is not None and std_short is not None
+                and general_short + std_short != short)
+            or (general_short_pct is not None and not 0 <= general_short_pct <= 100)
+            or (short_level is not None and std_short_level is not None and not 0 <= std_short_level <= short_level)):
+        problems.append("margin_short_breakdown_mismatch")
+
+    # Old saved screening rows had a transport status but no coverage proof.
+    # A standalone ratio input without transport metadata remains supported.
+    inst_complete = (record.get("short_report_status", "complete") == "complete"
+                     and record.get("short_report_coverage_complete", "short_report_status" not in record) is True)
+    inst_short_ratio = _number(record.get("short_report_observed_ratio_sum")) if inst_complete else None
 
     # Detect Japanese retail shareholder-perk (yutai) cross-trade pollution:
     # general margin short spikes massively before record dates and settles
@@ -334,20 +359,25 @@ def _supply(record: dict, rules: UniverseConfig) -> dict:
                 and std_short_level is not None and std_short_level < rules.B_MIN_SHORT_TO_VOLUME_20BD):
             yutai_suspected = True
 
-    # Effective short metrics for B: when yutai cross-trading is suspected and
-    # standardized margin short is available, judge strictly on standardized short.
-    eff_short_level = short_level
-    eff_short_change = short_change
-    eff_short_window = short_window
-    eff_short_basis = "total_margin_short"
-    if yutai_suspected and std_short_level is not None:
-        eff_short_level = std_short_level
+    # Use the same basis for balance, turnover, and change even if one is missing.
+    if yutai_suspected:
+        eff_short, eff_short_level = std_short, std_short_level
+        eff_short_window, eff_short_change = std_short_window, std_short_change
         eff_short_basis = "standardized_margin_short_yutai_filtered"
-        # Never fall back to total short change when standardized change is missing/zero-baseline.
-        eff_short_change = std_short_change
-        eff_short_window = std_short_window
+    else:
+        eff_short, eff_short_level = short, short_level
+        eff_short_window, eff_short_change = short_window, short_change
+        eff_short_basis = "total_margin_short"
+    short_positive = eff_short > 0 if eff_short is not None else None
+    # Older inputs may contain the verified ratio alone. Its positive denominator
+    # establishes the sign without reconstructing a share count from a rounded ratio.
+    if (yutai_suspected and "margin_short_std" not in record
+            and "margin_short_std" not in record["margin_metric_states"] and std_short_level is not None):
+        short_positive = std_short_level > 0
 
     warnings, observations = [], []
+    if not inst_complete:
+        warnings.append("institutional_short_coverage_incomplete")
     change21 = _number(record.get("return_21d"))
     if not problems:
         if yutai_suspected:
@@ -365,7 +395,7 @@ def _supply(record: dict, rules: UniverseConfig) -> dict:
                 observations.append("short_balance_growth_with_nonnegative_price_return")
         if record.get("margin_ratio_state") == "zero_short_balance":
             observations.append("zero_short_balance_not_low_ratio")
-        if inst_short_ratio is not None and inst_short_ratio >= .01:
+        if inst_short_ratio is not None and _at_least(inst_short_ratio, .01):
             observations.append("institutional_short_report_observed")
     return {"state": "unassessed" if problems else "caution" if warnings else "observed",
             "reasons": sorted(set(problems)), "warnings": warnings, "observations": observations,
@@ -373,7 +403,9 @@ def _supply(record: dict, rules: UniverseConfig) -> dict:
             "total_short_window_bd": short_window, "total_short_change_pct": short_change,
             "std_short_window_bd": std_short_window, "std_short_change_pct": std_short_change,
             "long_window_bd": long_window, "long_change_pct": long_change,
-            "short_balance": short, "short_to_volume_20bd": eff_short_level,
+            "short_balance": eff_short, "short_balance_positive": short_positive,
+            "total_short_balance": short, "std_short_balance": std_short,
+            "short_to_volume_20bd": eff_short_level,
             "total_short_to_volume_20bd": short_level, "std_short_to_volume_20bd": std_short_level,
             "general_short_pct": general_short_pct, "yutai_cross_suspected": yutai_suspected,
             "short_basis": eff_short_basis, "institutional_short_ratio_sum": inst_short_ratio,
@@ -509,10 +541,10 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
     guidance_ok = record.get("guidance_status") == "valid"
     b_core_growth_verified = bool(
         "extremely_low_possible_oneoff" not in peg_warning_set
-        and op_yoy_val is not None and op_yoy_val >= 30.
+        and op_yoy_val is not None and _at_least(op_yoy_val, 30.)
         and record.get("Q2") is True
         and accrual_val is not None and accrual_val <= .12
-        and guidance_ok and fwd_op_val is not None and fwd_op_val >= rules.B_MIN_FORWARD_GROWTH
+        and guidance_ok and fwd_op_val is not None and _at_least(fwd_op_val, rules.B_MIN_FORWARD_GROWTH)
     )
 
     age = _number(record.get("registration_price_age_bd"))
@@ -609,16 +641,20 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
             else:
                 route_hold.append("growth_oneoff_risk_review_required")
 
-        # Route-specific overheated handling: A stays at 15%, B allows momentum up to B_MAX_MA200_DISTANCE
-        # (tightened to B_RISK_OFF_MAX_MA200_DISTANCE during risk_off selloffs).
+        # B can have a stricter or looser cap than the legacy MA200 classification.
         route_price_state = price_state
-        b_ma200_cap = rules.B_RISK_OFF_MAX_MA200_DISTANCE if is_risk_off else rules.B_MAX_MA200_DISTANCE
-        if price_state == "overheated_wait":
-            if route == "b" and dist_ma200 is not None and dist_ma200 <= b_ma200_cap and not is_pullback:
+        if route == "b" and dist_ma200 is not None and price_state in {
+                "trend_transition", "uptrend_continuation", "overheated_wait"}:
+            cap = rules.B_MAX_MA200_DISTANCE
+            if is_risk_off:
+                cap = min(cap, rules.B_RISK_OFF_MAX_MA200_DISTANCE)
+            if not _at_least(cap, dist_ma200):
+                route_price_state = "overheated_wait"
+            elif price_state == "overheated_wait" and not is_pullback:
                 route_price_state = "uptrend_continuation"
                 route_warnings.append("momentum_extended_within_b_band")
-            else:
-                route_hold.append("price_condition:overheated_wait")
+        if route_price_state == "overheated_wait":
+            route_hold.append("price_condition:overheated_wait")
 
         # External TradingBot alignment: during risk_off, hold stocks already in 2-day SMA50 EXIT state
         if is_risk_off and record.get("sma50_exit_2d") is True:
@@ -630,13 +666,13 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
 
         # Route A risk-off & institutional-short guards
         if route == "a":
-            if inst_short is not None and inst_short >= rules.A_HIGH_INST_SHORT_WARN_RATIO:
+            if inst_short is not None and _at_least(inst_short, rules.A_HIGH_INST_SHORT_WARN_RATIO):
                 route_warnings.append("high_institutional_short_observed")
             if is_risk_off:
                 if ((atr_pct is not None and atr_pct > rules.A_RISK_OFF_MAX_ATR_PCT)
                         or (vol_ann is not None and vol_ann > rules.A_RISK_OFF_MAX_VOL_ANNUAL)):
                     route_hold.append("high_volatility_risk_off_wait")
-                if inst_short is not None and inst_short >= rules.A_RISK_OFF_MAX_INST_SHORT_RATIO:
+                if inst_short is not None and _at_least(inst_short, rules.A_RISK_OFF_MAX_INST_SHORT_RATIO):
                     route_hold.append("high_institutional_short_risk_off_wait")
                 if eval_per is not None and eval_per > rules.A_RISK_OFF_MAX_PER:
                     route_hold.append("a_high_valuation_risk_off_wait")
@@ -651,7 +687,7 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                 route_hold.append("high_volatility_risk_off_wait")
             if eval_per is not None and eval_per > rules.B_RISK_OFF_MAX_PER:
                 route_hold.append("b_high_valuation_risk_off_wait")
-            if inst_short is not None and inst_short >= rules.A_HIGH_INST_SHORT_WARN_RATIO:
+            if inst_short is not None and _at_least(inst_short, rules.A_HIGH_INST_SHORT_WARN_RATIO):
                 route_warnings.append("high_institutional_short_in_risk_off")
 
         growth = _growth(record, rules, upper, special_profit_distorted=special_profit_distorted)
@@ -709,11 +745,13 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
                 route_inputs.extend(supply["reasons"])
             if record.get("margin_frequency") != "daily":
                 route_inputs.append("daily_margin_required")
-            for key in ("short_balance", "short_to_volume_20bd", "short_change_pct"):
+            if supply["short_balance_positive"] is None:
+                route_inputs.append("short_evidence_missing:short_balance")
+            for key in ("short_to_volume_20bd", "short_change_pct"):
                 if supply[key] is None:
                     route_inputs.append("short_evidence_missing:" + key)
             if not supply["reasons"]:
-                if supply["short_balance"] is not None and supply["short_balance"] <= 0:
+                if supply["short_balance_positive"] is False:
                     route_excluded.append("short_balance_not_positive")
                 if supply["short_to_volume_20bd"] is not None and supply["short_to_volume_20bd"] < rules.B_MIN_SHORT_TO_VOLUME_20BD:
                     route_excluded.append("short_balance_to_volume_below_threshold")
@@ -740,17 +778,16 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
             if not defense_observed:
                 route_warnings.append("defense_inputs_unverified")
         if route == "b":
-            if supply["reasons"] or supply["short_to_volume_20bd"] is None or supply["short_change_pct"] is None:
+            if (supply["reasons"] or supply["short_balance_positive"] is None
+                    or supply["short_to_volume_20bd"] is None or supply["short_change_pct"] is None):
                 components["supply"] = None
             else:
                 lvl = _unit(supply["short_to_volume_20bd"] / 1.0)
                 chg = _unit(supply["short_change_pct"] / 50.)
                 inst = supply.get("institutional_short_ratio_sum")
-                # In risk_off, institutional shorting reflects trend-following sell pressure rather than squeeze fuel.
-                if inst is not None and inst > 0 and not is_risk_off:
-                    components["supply"] = rules.B_WEIGHT_SUPPLY * (.45 * lvl + .40 * chg + .15 * _unit(inst / .05))
-                else:
-                    components["supply"] = rules.B_WEIGHT_SUPPLY * (.5 * lvl + .5 * chg)
+                # Keep the base weights fixed when the optional institutional bonus is unavailable.
+                bonus = _unit(inst / .05) if inst is not None and record.get("market_regime") in {"risk_on", "neutral"} else 0.
+                components["supply"] = rules.B_WEIGHT_SUPPLY * (.45 * lvl + .40 * chg + .15 * bonus)
         score = None if any(value is None for value in components.values()) else sum(components.values())
         if score is None:
             route_inputs.append("score_components_unavailable")
@@ -782,10 +819,10 @@ def evaluate(record: dict, rules: UniverseConfig | Mapping[str, Any] | None = No
         "price", "ma_25", "ma_50", "distance_from_ma50", "distance_from_ma200",
         "atr_14_pct", "vol_annual_20d", "sma50_200_long_2d", "sma50_exit_2d",
         "return_21d", "return_63d", "return_rel_topix_63d", "turnover_persistence",
-        "margin_long", "margin_short", "margin_short_std", "margin_general_short_pct",
+        "margin_long", "margin_short", "margin_short_std", "margin_short_neg", "margin_general_short_pct",
         "margin_ratio", "margin_ratio_state", "margin_reference_date", "margin_pub_date", "margin_available_at",
         "margin_frequency", "margin_application_age_bd", "margin_metric_reasons",
-        "short_report_observed_ratio_sum", "short_report_active_holders",
+        "short_report_observed_ratio_sum", "short_report_active_holders", "short_report_status", "short_report_coverage_complete",
         "registration_margin_reference_date_mismatch")}
     return out
 
