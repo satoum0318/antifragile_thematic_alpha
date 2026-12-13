@@ -1,6 +1,8 @@
 # A・B登録候補スクリーニング仕様
 
-コード版 `1.6.1`、登録候補ロジック `JQ-UNIVERSE-AB-2.2`、基礎データロジック `JQ-STD-CORRECTED-1.4` に対応します。数値は設定を変更していない場合の既定値です。実行ごとの判定には `run_manifest.json` の `registration_rules` とロジック版を確認してください。
+コード版 `1.7.0`、登録候補ロジック `JQ-UNIVERSE-AB-2.2`、基礎データロジック `JQ-STD-CORRECTED-1.4` に対応します。数値は設定を変更していない場合の既定値です。実行ごとの判定には `run_manifest.json` の `registration_rules` とロジック版を確認してください。
+
+v1.7.0の[逆DCF診断](JQuants_Reverse_DCF.md)はA・B・B参考の判定と順位を確定してから計算します。既存のFCF利回りによる採点は維持し、逆DCFの値や未評価理由による加減点・保留は行いません。
 
 ## 対象と役割
 

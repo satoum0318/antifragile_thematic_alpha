@@ -9,6 +9,21 @@ from typing import Any
 import jq_universe
 
 
+_REVERSE_DCF_REASONS = {
+    "out_of_scope": "評価対象外",
+    "missing_market_cap": "時価総額を確認できません",
+    "stale_financials": "財務情報が古い",
+    "incomparable_history": "比較可能な財務履歴が不足（円建て3期が必要）",
+    "missing_cash_flow": "キャッシュフローが不足",
+    "unstable_cash_flow": "キャッシュフローが不安定（営業CFまたは営業CF＋投資CFが0以下の期あり）",
+    "invalid_target": "評価対象額が無効",
+    "out_of_range": "要求成長率が探索範囲外",
+    "unavailable_as_of": "個別の前提が情報締切時点で利用不可",
+    "missing_price": "株価を確認できません",
+    "invalid_inputs": "入力値が無効",
+}
+
+
 LABELS = {
     "eligible": "適格", "hold": "保留", "excluded": "対象外",
     "confirmed": "成長根拠を確認", "insufficient": "成長根拠不足",
@@ -302,6 +317,94 @@ def _financial_table(lines: list[str], candidates: list[dict], lane: str) -> Non
     _table(lines, ["コード", "通期営業利益・前年比（採点）", "直近累計営業利益・前年同期比",
                    "会社予想純利益・前期実績比", "会社予想営業利益・前期実績比", "同一年度の前回公表予想比",
                    "実績・会社予想PER（倍）", "PBR / ROE / FCF利回り", "採点用PER（倍）・時価総額基準"], rows)
+    _reverse_dcf_table(lines, candidates)
+
+
+def _reverse_dcf_table(lines: list[str], candidates: list[dict], *, show_identity: bool = False) -> None:
+    """Show frozen estimates only for displayed candidates with a diagnostic."""
+    rows, bases, skipped, prices = [], set(), {}, []
+    for record in candidates:
+        status = record.get("reverse_dcf_status")
+        if status is None or status == "disabled":
+            continue
+        code = record.get("code")
+        if show_identity:
+            code = f"{code} {record.get('name', '')}（{_fmt(record.get('price'), 2, '円')}）"
+        if status != "ok":
+            reason = _REVERSE_DCF_REASONS.get(status, "理由不明")
+            skipped.setdefault(reason, []).append(_escape(code))
+            continue
+        basis = record.get("reverse_dcf_basis")
+        bases.add(basis)
+        label = {"equity_proxy": "株主CF近似", "fcff": "FCFF"}.get(basis, "基準不明")
+        base = _fmt(record.get("reverse_dcf_base_cash_flow"), 0, "円")
+        years = _fmt(record.get("reverse_dcf_years"), 0, "年")
+        discount = _percent(record.get("reverse_dcf_discount_rate"), fraction=True)
+        terminal = _percent(record.get("reverse_dcf_terminal_growth"), fraction=True)
+        forecast = _number(record.get("reverse_dcf_forecast_growth"))
+        gap = _number(record.get("reverse_dcf_growth_gap"))
+        price = _number(record.get("reverse_dcf_forecast_price"))
+        price_cell = None
+        if forecast is not None and gap is not None:
+            if record.get("reverse_dcf_forecast_price_status") == "nonpositive_equity":
+                price_cell = "試算した株主価値が0以下"
+            elif price is not None:
+                price_cell = _fmt(price, 2, "円")
+        prices.append(price_cell)
+        past = _percent(record.get("reverse_dcf_historical_growth"), fraction=True) if basis == "equity_proxy" else "対象外"
+        low = _percent(record.get("reverse_dcf_implied_growth_low_rate"), fraction=True)
+        high = _percent(record.get("reverse_dcf_implied_growth_high_rate"), fraction=True)
+        rows.append([code, f"{label} {base}", f"{years} / {discount} / {terminal}",
+                     _percent(record.get("reverse_dcf_implied_growth"), fraction=True),
+                     _percent(forecast, fraction=True) if forecast is not None else "未設定",
+                     f"{gap * 100:+.1f}ポイント" if gap is not None else "未評価",
+                     past, f"{low} / {high}"])
+    if not rows and not skipped:
+        return
+    lines += ["**逆DCF参考診断**（適格判定・採点・順位に影響しません）", ""]
+    if rows:
+        lines += ["要求成長率は基準日の時価総額に見合うキャッシュフローの年平均成長率です。"
+                  "予測成長率には銘柄ごとに指定した仮定を使います。", ""]
+        headers = ["銘柄（基準日株価）" if show_identity else "コード", "基準CF", "期間 / 割引率 / 永続成長率", "要求成長率", "予測成長率",
+                   "差（予測−要求）", "過去実績", "要求成長率（割引率−1 / ＋1ポイント）"]
+        if any(price is not None for price in prices):
+            headers.append("個別予測に基づく参考株価")
+            for row, price in zip(rows, prices):
+                row.append(price or "未評価")
+        _table(lines, headers, rows)
+    if "equity_proxy" in bases:
+        lines.append("- 株主CF近似では純借入ゼロを仮定し、直近3期の営業CF＋投資CFの中央値を基準に株主資本コストで割り引きます。")
+        lines.append("- 過去実績は直近3期の最初と最後を比べた年平均成長率（2年CAGR）で、将来の予測とは区別します。")
+    if "fcff" in bases:
+        lines.append("- FCFFでは時価総額に純有利子負債を加え、個別指定の企業全体のフリーキャッシュフローを加重平均資本コスト（WACC）で割り引きます。")
+    for reason, codes in skipped.items():
+        lines.append(f"- 未評価（{'、'.join(codes)}） {reason}")
+    lines.append("")
+
+
+def reverse_dcf_report(records: list[dict], meta: dict, counts: dict, top: int, single: bool) -> str:
+    """Standalone view of frozen candidates with a new set of valuation assumptions."""
+    lines = ["# 逆DCF診断", "",
+             f"価格基準日 {_escape(meta.get('price_asof_date'))} ／ 情報締切 {_escape(meta.get('information_cutoff'))}",
+             f"元の実行ID {_escape(meta.get('run_id'))} ／ 入力状態 {_escape(meta.get('run_status'))}", "",
+             f"対象 {len(records):,}件のうち {counts.get('ok', 0):,}件を算定しました。"
+             "保存時の判定と順位を使っています。各銘柄の明細は同じフォルダーの `reverse_dcf.csv` で確認できます。", ""]
+    if single:
+        selections = [("指定銘柄", records)]
+    else:
+        selected = groups(records, top)
+        selections = [("A 候補", selected["top_registration_a.csv"]),
+                      ("B 候補", selected["top_registration_b.csv"]),
+                      ("B 参考候補", selected["top_registration_reference_b.csv"])]
+    for title, rows in selections:
+        if rows:
+            lines += ["## " + title, ""]
+            _reverse_dcf_table(lines, rows, show_identity=True)
+    if counts.get("ok", 0) != len(records):
+        lines += ["## 未評価の内訳", ""]
+        _table(lines, ["理由", "件数"], [[_REVERSE_DCF_REASONS.get(key, key), n]
+                                      for key, n in sorted(counts.items()) if key != "ok"])
+    return "\n".join(lines) + "\n"
 
 
 def _bot_alignment_table(lines: list[str], candidates: list[dict]) -> None:

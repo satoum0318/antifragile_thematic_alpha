@@ -10,7 +10,6 @@ import datetime as dt
 import json
 import threading
 import time
-from dataclasses import asdict
 
 
 SCHEMA = "jq-screening-workflow-v1"
@@ -309,18 +308,18 @@ def run_screening(bot, args, cfg) -> int:
                 if not isinstance(journal.get('work'), dict) or not journal.get('started_at'):
                     raise bot.DataError('screening_resume_invalid')
                 status['started_at'] = journal['started_at']
-                if journal.get('config_hash') != bot.digest(asdict(cfg)):
+                if journal.get('config_hash') != bot.digest(cfg.screening_inputs()):
                     if journal.get('history_years') != cfg.ADJUSTMENT_HISTORY_YEARS:
                         for item in journal.get('work', {}).get('symbols', {}).values():
                             item.pop('last_full_price_at', None)
                             item['complete'] = False
                     journal['margin_snapshot_id'] = journal['margin_source_snapshot_id'] = None
-                    journal['config_hash'] = bot.digest(asdict(cfg))
+                    journal['config_hash'] = bot.digest(cfg.screening_inputs())
                     journal['history_years'] = cfg.ADJUSTMENT_HISTORY_YEARS
                     bot.LOG.info('[再開設定変更] 保存済み履歴を照合し、取得元と信用残の組み合わせを作り直します')
             else:
                 journal = {'schema': SCHEMA, 'job_id': bot.new_id('screen_'),
-                           'started_at': status['started_at'], 'config_hash': bot.digest(asdict(cfg)),
+                           'started_at': status['started_at'], 'config_hash': bot.digest(cfg.screening_inputs()),
                            'history_years': cfg.ADJUSTMENT_HISTORY_YEARS,
                            'work': copy.deepcopy(store.snapshot()), 'margin_snapshot_id': None}
             status['job_id'] = journal['job_id']

@@ -30,7 +30,7 @@ DEFAULT_BUDGET = None  # Let the bot's active config select its checkpoint size.
 
 def _build_bot_argv(args: argparse.Namespace) -> List[str]:
     argv = ["JQuamtsScreeningBot.py", "--phase", args.phase]
-    if args.phase in {"analyze", "screen", "interactive"}:
+    if args.phase in {"analyze", "screen", "interactive", "reverse-dcf"}:
         argv += ["--top", str(args.top)]
     if args.phase in {"collect", "collect_all", "fields-audit", "margin_refresh", "screen", "update", "interactive"}:
         if args.budget is not None:
@@ -43,7 +43,7 @@ def _build_bot_argv(args: argparse.Namespace) -> List[str]:
             argv.append("--reset-pending")
     if args.code:
         argv += ["--code", args.code]
-    for name in ("snapshot_id", "margin_snapshot_id", "cache_dir", "output_dir", "config", "asof", "information_cutoff", "update_from"):
+    for name in ("snapshot_id", "margin_snapshot_id", "run_id", "cache_dir", "output_dir", "config", "asof", "information_cutoff", "update_from"):
         value = getattr(args, name, None)
         if value is not None:
             argv += ["--" + name.replace("_", "-"), str(value)]
@@ -69,7 +69,7 @@ def main():
     parser.add_argument("--phase",
                         choices=["screen", "show-report", "status", "update", "collect", "collect_all",
                                  "analyze", "single", "interactive", "fields-audit", "cache-audit", "cache-gc", "sector-update",
-                                 "margin_refresh", "margin_analyze"],
+                                 "margin_refresh", "margin_analyze", "reverse-dcf"],
                         default=DEFAULT_PHASE)
     parser.add_argument("--top", type=int, default=DEFAULT_TOP)
     parser.add_argument("--budget", type=int, default=DEFAULT_BUDGET)
@@ -78,6 +78,7 @@ def main():
     parser.add_argument("--force-full", action="store_true")
     parser.add_argument("--reset-pending", action="store_true")
     parser.add_argument("--snapshot-id")
+    parser.add_argument("--run-id")
     parser.add_argument("--margin-snapshot-id")
     parser.add_argument("--cache-dir")
     parser.add_argument("--output-dir")

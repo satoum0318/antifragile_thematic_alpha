@@ -4,7 +4,7 @@ J-Quants API V2 Standard のデータから、日本株の登録候補を **A（
 
 | コード | 登録候補の判定 | 基礎データと旧方式比較 |
 |---|---|---|
-| `1.6.1` | `JQ-UNIVERSE-AB-2.2` | `JQ-STD-CORRECTED-1.4` |
+| `1.7.0` | `JQ-UNIVERSE-AB-2.2` | `JQ-STD-CORRECTED-1.4` |
 
 [操作と仕様の索引](docs/スクリーニング仕様マニュアル.md) · [A・Bの条件と配点](docs/JQuants_Universe_AB_Implementation.md) · [バックテスト](docs/JQuants_Backtest_IC.md) · [変更履歴](CHANGELOG.md)
 
@@ -27,7 +27,20 @@ python runner.py
 | 5 | 収集・再分析・信用診断などの詳細メニューを開く | 操作により異なる |
 | q | 終了 | なし |
 
-### v1.6.1 に更新したとき
+### 逆DCFで株価に見合う成長率を調べる（v1.7.0）
+
+通常の更新でA・B・B参考のレポートに逆DCFが加わります。**要求成長率**は、基準日の時価総額を説明するために必要な年平均キャッシュフロー成長率です。既定では直近3期の簡易FCFの中央値、5年間、株主資本コスト8%、永続成長率1%で試算します。順位や採点には影響しません。
+
+過去の保存結果にも、通信や再採点をせずに適用できます。
+
+```powershell
+python runner.py --phase reverse-dcf
+python runner.py --phase reverse-dcf --code 1234
+```
+
+出力先は `output_standard/reverse_dcf/<診断ID>/` です。全銘柄の明細は `reverse_dcf.csv`、候補や指定銘柄の見方は `reverse_dcf.md` にあります。予測成長率を指定した場合だけ、要求成長率との差や参考株価を試算します。[計算方法・限界・銘柄別設定](docs/JQuants_Reverse_DCF.md)も確認してください。
+
+### v1.6.1 以前からの移行
 
 起動中の旧版は `q` で終了し、再起動後に「1」を選びます。以前のキャッシュやレポートは残してください。「2」は保存当時のレポートを表示するため、新しいルールでの再採点は行いません。
 
@@ -74,6 +87,7 @@ if (-not (Test-Path -LiteralPath .\api.ini)) {
 | 確認する内容 | ファイル |
 |---|---|
 | 順位、採点根拠、懸念点、信用需給 | `report_registration_top10.md` |
+| 逆DCFの前提、要求成長率、感応度、未評価理由 | `reverse_dcf.csv`（有効時） |
 | 正式適格の全件と上位（既定10件） | `registration_candidates_a.csv`、`top_registration_a.csv` と各B版 |
 | B参考の全件と表示分 | `registration_reference_b.csv`、`top_registration_reference_b.csv` |
 | 保留・入力不足・市場による対象外 | `registration_review.csv`、`screening_unavailable.csv`、`scope_excluded.csv` |
